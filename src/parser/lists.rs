@@ -1,18 +1,26 @@
-//! Comma-separated lists: one core (`list_items`) behind `delimited`, `delimited_after` and `separated`, so the
-//! separator, trailing-comma and recovery rules exist once. Also `close_delimiter`, for single-item brackets.
+//! Every repeating or delimited construct goes through one of four entry points, so separator, closer and recovery
+//! rules exist once:
 //!
-//! A list alternates between expecting an item and having just parsed one; see `list_items`. Separators are
-//! required, a trailing `,` is allowed, a missing `,` between two items is reported and recovered as if present,
-//! a bad item is reported by its own parser and skipped to the next `,` or the closer, and a missing closer is
-//! reported where it belongs. What a list *means* (grouping vs tuple, empty payloads, `self` placement) is
-//! validated by the caller afterwards, on the returned [`ParsedList`].
+//! - `open body close`: [`Parser::enclosed`]. Blocks, bodies, `[index]`: anything that isn't a list.
+//! - `open (item (, item)*)? close`: [`Parser::delimited`] (opener is the current token), [`Parser::delimited_opened`]
+//!   (opener already consumed), [`Parser::expect_delimited`] (opener required). They differ only in how the opener is
+//!   obtained.
+//! - `item (, item)*`: [`Parser::separated`]. No delimiters; ends at the boundary or at a given follow token.
+//! - `item*`: [`Parser::sequence`] and [`Parser::braced_sequence`]. No separator; see [`SequenceSpec`].
+//!
+//! Delimited lists and `separated` share one item loop ([`Parser::comma_items`]): a trailing `,` is allowed, and a
+//! forgotten `,`, a bad item or (for delimited lists) a missing closer is recovered from. Lists don't check what they
+//! mean (empty payload, grouping vs tuple): the caller does that on the returned value.
+//!
+//! The delimiter mechanics (the boundary guard, the closer and its recovery) are private to this file, and `enclosed`
+//! and `delimited_opened` are the only users: the closer must be handled after the guard has dropped.
 
 use crate::parser::ast::Delimited;
-use crate::parser::error::{Expected, ParseError, ParseErrorKind};
-use crate::parser::recovery::{RECOVERY_STOP, is_closer};
-use crate::parser::{PResult, Parser};
+use crate::parser::error::{Expected, ParseErrorKind};
+use crate::parser::recovery::{BoundaryGuard, CLOSERS, RESTART_ANYWHERE, RecoveryPolicy};
+use crate::parser::token_set::TokenSet;
+use crate::parser::{PResult, Parser, TokT};
 use crate::scanner::Span;
-use crate::scanner::TokenType as TokT;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Delim {
@@ -45,18 +53,12 @@ impl Delim {
     }
 }
 
-/// A parsed list, with what the parser needs to validate its shape. `close` is always a real span: when the
-/// closer is missing it's the point after the last token, and the error has already been reported.
 #[derive(Debug, Clone)]
 pub(super) struct ParsedList<T> {
     pub open: Span,
-    pub items: Vec<T>,
-    /// The last `,` when no item followed it. `(x)` vs `(x,)` differ only here.
-    pub trailing: Option<Span>,
+    pub inner: CommaItems<T>,
+    /// A zero-width point if the closer was missing (already reported).
     pub close: Span,
-    /// An item failed and was reported. `items` is then incomplete, so checks on the list's shape (empty
-    /// payload, one-element tuple) would only repeat that error and are skipped.
-    pub failed: bool,
 }
 
 impl<T> ParsedList<T> {
@@ -64,160 +66,213 @@ impl<T> ParsedList<T> {
         self.open.merge(self.close)
     }
 
-    /// The AST form, once the shape has been validated.
+    pub(super) fn items(&self) -> &[T] {
+        &self.inner.items
+    }
+
+    /// Use for "must not be empty" checks, so a failed item isn't reported twice.
+    pub(super) fn empty_without_error(&self) -> bool {
+        self.inner.empty_without_error()
+    }
+
     pub(super) fn into_ast(self) -> Delimited<T> {
         Delimited {
             open: self.open,
-            items: self.items,
+            items: self.inner.items,
             close: self.close,
         }
     }
 }
 
-/// One kind of delimited list. Written at the call site, next to the item parser that `item_start` mirrors.
+/// The items of a comma-separated construct, as parsed by [`Parser::comma_items`].
+#[derive(Debug, Clone)]
+pub(super) struct CommaItems<T> {
+    pub items: Vec<T>,
+    /// Only set if no item follows it. Tells `(x,)` from `(x)`.
+    pub trailing_comma: bool,
+    /// `items` is then incomplete: skip checks on the shape.
+    pub had_bad_item: bool,
+}
+
+impl<T> CommaItems<T> {
+    /// Use for "must not be empty" checks, so a failed item isn't reported twice.
+    pub(super) fn empty_without_error(&self) -> bool {
+        self.items.is_empty() && !self.had_bad_item
+    }
+}
+
+/// Describes one kind of delimited list. Build it at the call site, next to the item parser.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct ListSpec {
     pub delim: Delim,
-    /// Singular noun for one item ("argument"), used in messages.
-    pub item: &'static str,
-    /// FIRST set of an item. After an item, a token in this set means a forgotten `,`; any other token means
-    /// the list is over.
-    pub item_start: &'static [TokT],
+    /// Singular, for messages ("argument").
+    pub noun: &'static str,
+    /// Must match what the item parser accepts. Used to tell a forgotten `,` from the end of the list.
+    pub item_first: TokenSet,
+    /// If set, a `;` followed by an item or a closer is a mistyped `,`: reported with this note, and the list goes on.
+    /// Only for lists where a `;` can't end anything outside them (declaration bodies, not `f(a;`).
+    pub semicolon_note: Option<&'static str>,
 }
 
 impl ListSpec {
-    const fn new(delim: Delim, item: &'static str, item_start: &'static [TokT]) -> Self {
+    pub(super) const fn new(delim: Delim, noun: &'static str, item_first: TokenSet) -> Self {
         ListSpec {
             delim,
-            item,
-            item_start,
+            noun,
+            item_first,
+            semicolon_note: None,
         }
     }
 
-    pub(super) const fn paren(item: &'static str, item_start: &'static [TokT]) -> Self {
-        Self::new(Delim::Paren, item, item_start)
-    }
-
-    pub(super) const fn bracket(item: &'static str, item_start: &'static [TokT]) -> Self {
-        Self::new(Delim::Bracket, item, item_start)
-    }
-
-    pub(super) const fn brace(item: &'static str, item_start: &'static [TokT]) -> Self {
-        Self::new(Delim::Brace, item, item_start)
-    }
-
-    pub(super) const fn angle(item: &'static str, item_start: &'static [TokT]) -> Self {
-        Self::new(Delim::Angle, item, item_start)
-    }
-
-    pub(super) const fn pipe(item: &'static str, item_start: &'static [TokT]) -> Self {
-        Self::new(Delim::Pipe, item, item_start)
+    /// See [`Self::semicolon_note`].
+    pub(super) const fn semicolon_typo(self, note: &'static str) -> Self {
+        ListSpec {
+            semicolon_note: Some(note),
+            ..self
+        }
     }
 }
 
-struct ListItems<T> {
-    items: Vec<T>,
-    trailing: Option<Span>,
-    failed: bool,
-    /// Recovery from a failed item stopped somewhere other than `,` or the closer: the closer error would only
-    /// repeat the item error.
-    broken: bool,
+/// Describes one kind of sequence (`item*`): what starts an item, what ends the sequence, and how to recover from a
+/// failed item. Build it as a `const`: the policy is checked against the sequence at compile time.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct SequenceSpec {
+    /// Must match what the item parser accepts.
+    item_first: TokenSet,
+    /// Tokens besides the boundary that end the sequence: ones the container can't hold, so its closer is missing.
+    ends_at: TokenSet,
+    policy: RecoveryPolicy,
+}
+
+impl SequenceSpec {
+    /// Fails to compile if `policy` doesn't [fit](RecoveryPolicy::fits) the sequence.
+    pub(super) const fn new(
+        item_first: TokenSet,
+        ends_at: TokenSet,
+        policy: RecoveryPolicy,
+    ) -> Self {
+        assert!(
+            policy.fits(item_first, ends_at),
+            "recovery policy doesn't fit the sequence"
+        );
+        SequenceSpec {
+            item_first,
+            ends_at,
+            policy,
+        }
+    }
 }
 
 impl<'src> Parser<'src> {
-    /// Parses `open (item (',' item)* ','?)? close`, starting at the opener. Never fails.
+    // --- Delimited constructs ---
+
+    /// `open body close` for a construct that isn't a list, after the caller consumed the opener: parses `body`, then the
+    /// closer with the same recovery as lists. If `body` fails, the closer is left for the recovery point to deal with.
+    pub(super) fn enclosed<T>(
+        &mut self,
+        open: Span,
+        delim: Delim,
+        body: impl FnOnce(&mut Self) -> PResult<T>,
+    ) -> PResult<(T, Span)> {
+        let value = body(&mut self.inside(open, delim))?;
+        Ok((value, self.expect_closer(open, delim)))
+    }
+
+    /// A list starting at its opener, which must be the current token. Never fails.
     pub(super) fn delimited<T>(
         &mut self,
         spec: ListSpec,
-        item: impl FnMut(&mut Self) -> PResult<T>,
+        parse_item: impl FnMut(&mut Self) -> PResult<T>,
     ) -> ParsedList<T> {
         let open = self.advance_kind(spec.delim.open()).span;
-        self.delimited_after(open, spec, item)
+        self.delimited_opened(open, spec, parse_item)
     }
 
-    /// [`Self::delimited`] for a caller that had to consume the opener itself to decide what follows (`?(`,
-    /// `[` before checking for `[:]`, `(` before telling a destructure from a tuple payload).
-    pub(super) fn delimited_after<T>(
+    /// Use when the opener is required but not yet checked (`func f(`, `struct S {`). Fails only if it is missing, with
+    /// `after` naming what precedes it.
+    pub(super) fn expect_delimited<T>(
+        &mut self,
+        spec: ListSpec,
+        after: &'static str,
+        parse_item: impl FnMut(&mut Self) -> PResult<T>,
+    ) -> PResult<ParsedList<T>> {
+        let open = self.expect(spec.delim.open(), after)?.span;
+        Ok(self.delimited_opened(open, spec, parse_item))
+    }
+
+    /// A list whose opener (at `open`) the caller already consumed to decide what follows it (`?(`, `[` before `[:]`).
+    /// Never fails.
+    pub(super) fn delimited_opened<T>(
         &mut self,
         open: Span,
         spec: ListSpec,
-        item: impl FnMut(&mut Self) -> PResult<T>,
+        parse_item: impl FnMut(&mut Self) -> PResult<T>,
     ) -> ParsedList<T> {
-        let list = self.list_items(spec.item, spec.item_start, &[spec.delim.close()], item);
-        let close = if list.broken {
-            self.previous.span.point_after()
-        } else {
-            let after_item = !list.items.is_empty() && list.trailing.is_none();
-            self.close_list(open, spec.delim, after_item)
-        };
+        let list = self.inside(open, spec.delim).comma_items(
+            spec.noun,
+            spec.item_first,
+            spec.semicolon_note,
+            parse_item,
+        );
+        let close = self.expect_closer(open, spec.delim);
+
         ParsedList {
             open,
-            items: list.items,
-            trailing: list.trailing,
+            inner: list,
             close,
-            failed: list.failed,
         }
     }
 
-    /// An undelimited list, ending before any token in `until` (not consumed): `impl T: A, B {`. `noun` and
-    /// `item_start` are as in [`ListSpec`].
+    // --- Comma-separated items ---
+
+    /// `item (, item)*` with no delimiters, ending at the boundary or at a token in `until` (`impl T: A, B {`). Never
+    /// fails. Unlike a delimited list, an empty one is valid here and the caller decides what that means.
     pub(super) fn separated<T>(
         &mut self,
-        until: &[TokT],
+        until: impl Into<TokenSet>,
         noun: &'static str,
-        item_start: &'static [TokT],
-        item: impl FnMut(&mut Self) -> PResult<T>,
-    ) -> Vec<T> {
-        self.list_items(noun, item_start, until, item).items
+        item_first: TokenSet,
+        parse_item: impl FnMut(&mut Self) -> PResult<T>,
+    ) -> CommaItems<T> {
+        self.awaiting(until)
+            .comma_items(noun, item_first, None, parse_item)
     }
 
-    /// The list core, starting after the opener and stopping before the closer (`close`), which the caller
-    /// handles. It alternates between two states:
+    /// The loop behind [`Self::delimited_opened`] and [`Self::separated`]: parses the items, leaving the end of the list
+    /// (a closer, or whatever follows) to the caller. The loop alternates between two states:
     ///
-    /// - Expecting an item (after the opener or a `,`): the closer ends the list (so `,)` ends it like `)`), a
-    ///   boundary token (see [`Self::at_list_boundary`]) ends it with the closer missing, and anything else is
-    ///   parsed as an item, so a bad item is reported by its own parser.
-    /// - After an item: `,` expects the next item, a token in `item_start` is the next item with its `,`
-    ///   forgotten (see [`Self::missing_separator`]), and anything else ends the list; if it isn't the closer,
-    ///   the caller reports it missing.
+    /// - Expecting an item: ends at a token that can't start one and is a list boundary
+    ///   ([`Self::at_end_before_item`]). Any other token goes to `parse_item`, so that it reports what is wrong.
+    /// - After an item: `,` continues. Without it, [`Self::at_end_after_item`] decides between the end of the list and
+    ///   a forgotten `,`.
     ///
     /// Every iteration consumes a token or ends the loop.
-    fn list_items<T>(
+    fn comma_items<T>(
         &mut self,
         noun: &'static str,
-        item_start: &'static [TokT],
-        close: &[TokT],
-        mut item: impl FnMut(&mut Self) -> PResult<T>,
-    ) -> ListItems<T> {
-        // The opener's line, or for `separated` the line of the token before the first item.
-        let start_line = self.previous.span.line;
-        let mut list = ListItems {
+        item_first: TokenSet,
+        semicolon_note: Option<&'static str>,
+        mut parse_item: impl FnMut(&mut Self) -> PResult<T>,
+    ) -> CommaItems<T> {
+        let mut list = CommaItems {
             items: vec![],
-            trailing: None,
-            failed: false,
-            broken: false,
+            trailing_comma: false,
+            had_bad_item: false,
         };
         loop {
-            // Expecting an item.
-            if self.check_any(close) || (!self.check_any(item_start) && self.at_list_boundary()) {
-                break;
-            }
-            if self.check(TokT::Comma) {
-                // `f(,)` / `f(a,,b)`
-                self.errors
-                    .push(self.err_unexpected(Expected::Item(noun), None));
-                self.advance();
+            // Expecting an item. The `,` comes first: an enclosing list's `,` may be on the boundary.
+            if self.skip_stray_comma(noun) {
                 continue;
             }
-            list.trailing = None;
-            match item(self) {
-                Ok(t) => list.items.push(t),
-                Err(e) => {
-                    self.errors.push(e);
-                    list.failed = true;
-                    self.skip_to(&[&[TokT::Comma], close, RECOVERY_STOP]);
-                    if !self.check(TokT::Comma) && !self.check_any(close) {
-                        list.broken = true;
+            if !self.check_any(item_first) && self.at_end_before_item() {
+                break;
+            }
+            list.trailing_comma = false;
+            match self.comma_item(&mut parse_item) {
+                Some(item) => list.items.push(item),
+                None => {
+                    list.had_bad_item = true;
+                    if !self.check(TokT::Comma) {
                         break;
                     }
                 }
@@ -225,54 +280,181 @@ impl<'src> Parser<'src> {
 
             // After an item.
             if self.try_consume(TokT::Comma) {
-                list.trailing = Some(self.previous.span);
+                list.trailing_comma = true;
                 continue;
             }
-            if self.check_any(item_start) && self.missing_separator(close, start_line) {
-                let kind = ParseErrorKind::MissingSeparator {
-                    item: noun,
-                    found: self.found(),
-                };
-                self.report(kind, self.previous.span.point_after());
+            if let Some(note) = semicolon_note
+                && self.take_semicolon_for_comma(noun, item_first, note)
+            {
+                list.trailing_comma = true;
                 continue;
             }
-            break;
+            if self.at_end_after_item(item_first) {
+                break;
+            }
+            self.report_missing_comma(noun);
         }
         list
     }
 
-    /// At an item position, a token that ends the list rather than starting a bad item: EOF, a statement
-    /// boundary or a closer of an enclosing construct. Checked only for tokens outside `item_start`, since
-    /// struct fields start with `public`.
-    fn at_list_boundary(&self) -> bool {
-        self.at_eof() || self.check_any(RECOVERY_STOP) || is_closer(self.current.kind)
+    /// One item. The `,` ends a broken item, as the closer does: it is reported and skipped up to the next restart
+    /// point, and `None` is returned.
+    fn comma_item<T>(&mut self, parse_item: &mut impl FnMut(&mut Self) -> PResult<T>) -> Option<T> {
+        let mut p = self.awaiting(TokT::Comma);
+        match parse_item(&mut p) {
+            Ok(item) => Some(item),
+            Err(err) => {
+                p.emit(err);
+                p.sync(RecoveryPolicy::LIST);
+                None
+            }
+        }
     }
 
-    /// After an item, whether the current token (one in `item_start`) is the next item with its `,` forgotten,
-    /// rather than the code after a list whose closer is missing. While the list still fits on its first line,
-    /// a token starting a new line is taken as the code after it (`f(a, b⏎g(c);`), unless it is directly
-    /// followed by `,` or the closer (`f(a⏎b)`).
-    fn missing_separator(&self, close: &[TokT], start_line: u32) -> bool {
-        let at_line_break = self.at_line_start() && self.previous.span.line == start_line;
-        !at_line_break || self.check_next(TokT::Comma) || close.contains(&self.next.kind)
+    /// `f(,)` / `f(a,,b)`: a `,` where an item should start is reported and skipped.
+    fn skip_stray_comma(&mut self, noun: &'static str) -> bool {
+        if !self.check(TokT::Comma) {
+            return false;
+        }
+        self.emit(self.err_unexpected(Expected::Item(noun), None));
+        self.advance();
+        true
     }
 
-    /// Consumes the closer of `delim`. If it's missing, reports it with a label on `open`, skips (balanced, and
-    /// not past a statement boundary) to the closer and consumes it if found. Never fails.
+    /// `struct S { a: Int; b: Int }`: a `;` followed by an item or a closer is a mistyped `,`. Returns whether it was taken.
+    fn take_semicolon_for_comma(
+        &mut self,
+        noun: &'static str,
+        item_first: TokenSet,
+        note: &'static str,
+    ) -> bool {
+        if !(self.check(TokT::Semicolon) && self.check_next_any(item_first.union(CLOSERS))) {
+            return false;
+        }
+        let error = self.err_unexpected(Expected::Token(TokT::Comma), Some(noun));
+        self.emit(error.with_note(note));
+        self.advance();
+        true
+    }
+
+    fn report_missing_comma(&mut self, noun: &'static str) {
+        let kind = ParseErrorKind::MissingSeparator {
+            item: noun,
+            found: self.found(),
+        };
+        self.report(kind, self.previous.span.point_after());
+    }
+
+    /// Only meaningful for tokens outside `item_first`: struct fields start with `public`, which is also in
+    /// [`RESTART_ANYWHERE`].
+    fn at_end_before_item(&self) -> bool {
+        self.check_any(RESTART_ANYWHERE) || self.at_awaited()
+    }
+
+    /// Otherwise the token is taken as the next item with its `,` forgotten. The line-start rule covers code following an
+    /// unclosed list (`foo(a, b⏎match y {`).
+    fn at_end_after_item(&self, item_first: TokenSet) -> bool {
+        !self.check_any(item_first) || self.at_awaited() || self.at_line_restart()
+    }
+
+    /// The current token is most likely the code after an unclosed list: something an enclosing construct awaits, a
+    /// restart token, or EOF. The same stops [`RecoveryPolicy::LIST`] has.
+    fn at_code_after_list(&self) -> bool {
+        self.at_end_before_item() || self.at_line_restart()
+    }
+
+    // --- Sequences ---
+
+    /// `item*` with no separator between items (statements, members, `match` arms) inside a container whose closer the
+    /// caller handles. A failed item is reported and skipped according to the spec's policy.
     ///
-    /// There is no skip where it couldn't find the right closer: for `<>` and `|…|`, which aren't depth-tracked
-    /// (`List<List<number> = []` would skip past the `=`), and when a list that fit on one line ended at a line
-    /// break, where the next line is new code (`f(a, b⏎g(c);`).
-    ///
-    /// A closer glued to the next token is split off it (see [`glued_rest`]).
-    pub(super) fn close_delimiter(&mut self, open: Span, delim: Delim) -> Span {
-        self.close_list(open, delim, false)
+    /// The sequence ends at EOF, or at a token outside `item_first` that is on the boundary or in `ends_at`.
+    pub(super) fn sequence<T>(
+        &mut self,
+        spec: SequenceSpec,
+        mut parse_item: impl FnMut(&mut Self) -> PResult<T>,
+    ) -> Vec<T> {
+        let mut items = vec![];
+        while !self.at_sequence_end(spec) {
+            let before = self.pos;
+            match parse_item(self) {
+                Ok(t) => items.push(t),
+                Err(e) => {
+                    self.emit(e);
+                    self.sync(spec.policy);
+                    // Fallback: Recovery should always either skip tokens or work with the current rule
+                    if self.pos == before {
+                        self.advance();
+                        self.sync(spec.policy);
+                    }
+                }
+            }
+        }
+        items
     }
 
-    /// [`Self::close_delimiter`] for a list. `after_item`: the list ended right after an item, so unless the
-    /// current token ends the statement, a `,` is as likely a fix as the closer, and the error names both. Not for
-    /// `<>` and `|…|`, whose next token always belongs to the code around them (`List<number> =`).
-    fn close_list(&mut self, open: Span, delim: Delim, after_item: bool) -> Span {
+    /// `{ item* }`, for a `{` that must be there (`after` names what precedes it). Fails only if the `{` is missing.
+    /// Returns the items and the span of the whole braces.
+    pub(super) fn braced_sequence<T>(
+        &mut self,
+        after: &'static str,
+        spec: SequenceSpec,
+        parse_item: impl FnMut(&mut Self) -> PResult<T>,
+    ) -> PResult<(Vec<T>, Span)> {
+        let open = self.expect(Delim::Brace.open(), after)?.span;
+        let (items, close) =
+            self.enclosed(open, Delim::Brace, |p| Ok(p.sequence(spec, parse_item)))?;
+        Ok((items, open.merge(close)))
+    }
+
+    /// A token that can start an item never ends the sequence. Otherwise it ends at the boundary or at `ends_at`.
+    fn at_sequence_end(&self, spec: SequenceSpec) -> bool {
+        if self.check_any(spec.item_first) {
+            return false;
+        }
+        self.at_awaited() || self.check_any(spec.ends_at)
+    }
+
+    // --- Delimiters ---
+
+    /// Use after consuming an opener (at `open`), for parsing up to its closer.
+    ///
+    /// A `{ }` hides the outer follow tokens and keeps only the outer closers: an `if` condition's `{` or a list's `,`
+    /// says nothing about the statements of a block nested in it (`f({ a, b })`).
+    fn inside(&mut self, open: Span, delim: Delim) -> BoundaryGuard<'_, 'src> {
+        let mut guard = self.awaiting(delim.close());
+        if delim == Delim::Brace {
+            let closers = CLOSERS.with(TokT::Eof);
+            guard.boundary.awaited = guard.boundary.awaited.intersection(closers);
+            guard.boundary.brace_line = Some(open.line);
+        }
+        guard
+    }
+
+    /// Whether the `}` found while closing a non-brace list is a typo for its closer (`[1, 3, };`) and not the end of the
+    /// enclosing block: it is mid-line on the opener's line, while the block's `{` is on an earlier one.
+    fn at_mistyped_brace(&self, open: Span, delim: Delim) -> bool {
+        delim != Delim::Brace
+            && self.check(TokT::RightBrace)
+            && !self.at_line_start()
+            && self.current.start_line() == open.line
+            && self
+                .boundary
+                .brace_line
+                .is_some_and(|line| line < open.line)
+    }
+
+    /// Call after the [`Self::inside`] guard has dropped, so the boundary holds only what outer
+    /// constructs await. Never fails; a missing closer is reported with a label on `open`, and then:
+    ///
+    /// - a mistyped `}` ([`Parser::at_mistyped_brace`]) is taken as the closer;
+    /// - before the code after the list ([`Self::at_code_after_list`]) nothing is consumed;
+    /// - anything else, junk or a closer nobody awaits, is skipped like a bad item, up to this list's closer if it
+    ///   comes first. The parent never sees it.
+    ///
+    /// The error is "expected the closer" in every case, even if the closer turns up after the junk: the item check
+    /// already ruled out a missing `,`, and what follows may as well be part of some other construct.
+    fn expect_closer(&mut self, open: Span, delim: Delim) -> Span {
         let close = delim.close();
         if self.check(close) {
             return self.advance().span;
@@ -284,18 +466,19 @@ impl<'src> Parser<'src> {
             open,
             close,
             found: self.found(),
-            after_item: after_item
-                && !matches!(delim, Delim::Angle | Delim::Pipe)
-                && !self.at_line_start()
-                && !self.at_list_boundary(),
         };
-        self.errors
-            .push(ParseError::new(kind, self.expected_span()));
-        let at_line_break = self.at_line_start() && self.previous.span.line == open.line;
-        if matches!(delim, Delim::Angle | Delim::Pipe) || at_line_break {
+        if self.at_mistyped_brace(open, delim) {
+            self.report(kind, self.current_error_span());
+            return self.advance().span;
+        }
+        if self.at_code_after_list() {
+            self.report(kind, self.expected_span());
             return self.previous.span.point_after();
         }
-        self.skip_to(&[&[close], RECOVERY_STOP]);
+        // Junk after an item (`<A ** >`) or this list's closer mistyped (`f(1]`): one mistake, one error.
+        self.report(kind, self.current_error_span());
+        self.awaiting(close).sync(RecoveryPolicy::LIST);
+
         if self.check(close) {
             self.advance().span
         } else {
@@ -304,9 +487,8 @@ impl<'src> Parser<'src> {
     }
 }
 
-/// The rest of `found` when it is the closer `close` glued to the next token by the scanner's longest match:
-/// `List<number>= []` lexes `>=`. The only closer that prefixes another token is `>`; `>>` would join here if
-/// it ever becomes an operator.
+/// For a closer the scanner glued to the next token (`List<number>= []` lexes `>=`): returns what remains after
+/// splitting `close` off `found`. Only `>` needs it; `>>` would too if it became an operator.
 fn glued_rest(close: TokT, found: TokT) -> Option<TokT> {
     match (close, found) {
         (TokT::Greater, TokT::GreaterEqual) => Some(TokT::Equal),

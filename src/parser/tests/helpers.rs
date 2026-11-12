@@ -141,6 +141,22 @@ pub fn assert_error_contains(src: &str, fragment: &str) {
     );
 }
 
+/// At least one error carries a note containing `fragment`.
+#[track_caller]
+pub fn assert_error_note(src: &str, fragment: &str) {
+    let notes: Vec<_> = parse_errors(src)
+        .into_iter()
+        .filter_map(|e| match e.kind {
+            crate::parser::error::ParseErrorKind::Expected { note, .. } => note,
+            _ => None,
+        })
+        .collect();
+    assert!(
+        notes.iter().any(|n| n.contains(fragment)),
+        "no note containing `{fragment}` for `{src}`; notes: {notes:#?}"
+    );
+}
+
 /// The node found by following `path` (see [`Node::find_path`]) covers exactly `expected` in the source.
 /// Paths select direct children only: `let/binary/num[1]` is the second `num` of the first `binary` of the first `let`.
 #[track_caller]

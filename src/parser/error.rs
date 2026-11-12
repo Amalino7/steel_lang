@@ -1,8 +1,7 @@
 //! Parser and lexer errors, and their conversion into diagnostics.
 //!
 //! A [`ParseError`] is a [`ParseErrorKind`] and the span it is reported at. Expected-token errors compute that span
-//! once, in `Parser::err_expected`, so the position rule lives in one place. Kinds hold spans and token kinds, never
-//! tokens, so errors don't borrow the source.
+//! once, in `Parser::err_missing`, so the position rule lives in one place.
 //!
 //! Codes are `E1000`–`E1099`, one per kind, grouped by tens:
 //!
@@ -16,7 +15,7 @@
 
 use crate::diagnostics::builder::DiagBuilder;
 use crate::diagnostics::{Diagnostic, DiagnosticContext, IntoDiagnostic};
-use crate::scanner::{Span, TokenType, Unterminated};
+use crate::scanner::{Span, TokenType};
 use std::fmt::{Display, Formatter};
 
 #[derive(Debug, Clone, PartialEq)]
@@ -34,14 +33,14 @@ pub enum ParseErrorKind {
     /// Reported on the escape sequence itself.
     InvalidEscape(EscapeError),
     InvalidNumber(NumberError),
-    /// `t.01`, `t.1_0`: a tuple index names a field, so it has one spelling. The access is still built; `index`
-    /// is the value it means.
+
+    /// `t.01`, `t.1_0`: a tuple index names a field, so it must have one spelling.
+    /// `index` is the actual index value
     TupleIndexNotPlain {
         index: usize,
     },
     /// `t.99999999999999999999`: more than any tuple could hold.
     TupleIndexTooLarge,
-
     /// Something required is missing. The span is `found`'s, or the point after the previous token when `found`
     /// starts a new line.
     Expected {
@@ -49,6 +48,8 @@ pub enum ParseErrorKind {
         /// Noun phrase for "expected X after <after>".
         after: Option<&'static str>,
         found: Found,
+        /// Set by the parser that knows why `found` is wrong there ("`let` isn't allowed in an `impl` block").
+        note: Option<&'static str>,
     },
     /// A keyword where a name is required (`let match = 1;`).
     KeywordAsName {
@@ -60,16 +61,24 @@ pub enum ParseErrorKind {
         open: Span,
         close: TokenType,
         found: Found,
-        /// A list stopped right after an item, on a token that doesn't end a statement, so a `,` would continue
-        /// it as well as the closer would end it (`f(a = b)`).
-        after_item: bool,
+    },
+    /// The `}` that ends an interpolation is missing; something else follows its expression. The span is where
+    /// the `}` belongs; `open` is the `${`.
+    UnclosedInterpolation {
+        open: Span,
+        found: Found,
     },
     /// A `,` is missing between two items. The span is the point after the first; `found` is the second.
     MissingSeparator {
         item: &'static str,
         found: Found,
     },
-
+    /// A `,` is missing after a match arm, and the arm's value went on to take the next arm's pattern as a member
+    /// access (`1⏎.B => 2` reads `1.B`), noticed only at the next `=>`. The span is where the `,` belongs;
+    /// `swallowed` is the pattern that was taken.
+    ArmPatternSwallowed {
+        swallowed: Span,
+    },
     /// `public` on a construct that doesn't take it; the span is the `public` token.
     VisibilityNotAllowed {
         reason: &'static str,
@@ -87,19 +96,27 @@ pub enum ParseErrorKind {
     OneElementTuple(ParenContext),
     /// A shorthand field pattern (`: pattern`) whose pattern isn't a plain name, so there is no field name.
     FieldPatternWithoutName,
-
+    /// Reported when trying to assign something unassignable e.g. `10 = a`
     InvalidAssignmentTarget,
-    /// A list literal item in a map literal or the reverse. `first` is the first item, which decided the kind.
+
+    /// A list literal item in a map literal or the reverse, e.g. `[1,2, 3:10]`.
+    /// `first` is the first item, which decided the kind.
     MixedCollection {
         first: Span,
         is_map: bool,
     },
+    /// `"${}"`: an interpolation without an expression. The span covers the `${}`.
+    EmptyInterpolation,
 
     /// An `import` after other declarations.
     ImportNotAtTop,
+    /// A group that imports nothing e.g. `import a/{}`.
     EmptyImportGroup,
+    /// Names in the path are non-ascii.
     NonAsciiImportPath,
 }
+
+pub use crate::scanner::Unterminated;
 
 /// What an [`ParseErrorKind::Expected`] error wanted.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -157,6 +174,15 @@ pub enum EscapeError {
 }
 
 impl ParseError {
+    /// Adds a note to an [`ParseErrorKind::Expected`] error. Other kinds have fixed notes, so this is a parser bug.
+    pub fn with_note(mut self, text: &'static str) -> Self {
+        match &mut self.kind {
+            ParseErrorKind::Expected { note, .. } => *note = Some(text),
+            other => debug_assert!(false, "note on a non-`Expected` error: {other:?}"),
+        }
+        self
+    }
+
     pub fn new(kind: ParseErrorKind, span: Span) -> Self {
         ParseError { kind, span }
     }
@@ -175,6 +201,8 @@ impl ParseError {
             K::KeywordAsName { .. } => "E1011",
             K::UnclosedDelimiter { .. } => "E1012",
             K::MissingSeparator { .. } => "E1013",
+            K::UnclosedInterpolation { .. } => "E1014",
+            K::ArmPatternSwallowed { .. } => "E1015",
 
             K::VisibilityNotAllowed { .. } => "E1020",
             K::SelfOutsideMethod => "E1021",
@@ -185,6 +213,7 @@ impl ParseError {
 
             K::InvalidAssignmentTarget => "E1030",
             K::MixedCollection { .. } => "E1031",
+            K::EmptyInterpolation => "E1032",
 
             K::ImportNotAtTop => "E1040",
             K::EmptyImportGroup => "E1041",
@@ -216,6 +245,7 @@ impl ParseError {
                 expected,
                 after,
                 found,
+                ..
             } => {
                 let after = after.map_or(String::new(), |a| format!(" after {a}"));
                 format!(
@@ -227,18 +257,19 @@ impl ParseError {
             K::KeywordAsName { keyword } => {
                 format!("`{keyword}` is a keyword and can't be used as a name")
             }
-            K::UnclosedDelimiter {
-                close,
-                found,
-                after_item: true,
-                ..
-            } => format!("expected `,` or `{close}`, found {}", describe(found.kind)),
             K::UnclosedDelimiter { close, found, .. } => format!(
                 "expected `{close}` to close `{}`, found {}",
                 opener(*close),
                 describe(found.kind)
             ),
             K::MissingSeparator { item, .. } => format!("missing `,` after {item}"),
+            K::ArmPatternSwallowed { .. } => "missing `,` after match arm".to_string(),
+            K::UnclosedInterpolation { found, .. } => {
+                format!(
+                    "expected `}}` to close `${{`, found {}",
+                    describe(found.kind)
+                )
+            }
 
             K::VisibilityNotAllowed { reason } => format!("`public` is not allowed here: {reason}"),
             K::SelfOutsideMethod => "`self` is only allowed in methods".to_string(),
@@ -269,6 +300,7 @@ impl ParseError {
             K::MixedCollection { is_map: false, .. } => {
                 "unexpected `key: value` in a list literal".to_string()
             }
+            K::EmptyInterpolation => "empty interpolation".to_string(),
 
             K::ImportNotAtTop => "imports must come before all other declarations".to_string(),
             K::EmptyImportGroup => "empty import group".to_string(),
@@ -323,31 +355,31 @@ impl IntoDiagnostic for ParseError {
             }
             K::TupleIndexTooLarge => error("too large"),
             K::Expected {
-                expected, found, ..
+                expected,
+                found,
+                note,
+                ..
             } => with_found(
                 error(&format!("expected {}", describe_expected(expected))),
                 found,
                 span,
-            ),
+            )
+            .with_optional_note(note.map(String::from)),
             K::KeywordAsName { keyword } => {
                 error("keyword").with_help(format!("rename it, e.g. `{keyword}_`"))
             }
-            K::UnclosedDelimiter {
-                open,
-                close,
-                found,
-                after_item,
-            } => {
-                let label = if after_item {
-                    format!("expected `,` or `{close}`")
-                } else {
-                    format!("expected `{close}`")
-                };
-                let builder =
-                    error(&label).with_secondary(open, format!("unclosed `{}`", opener(close)));
+            K::UnclosedDelimiter { open, close, found } => {
+                let builder = error(&format!("expected `{close}`"))
+                    .with_secondary(open, format!("unclosed `{}`", opener(close)));
                 with_found(builder, found, span)
             }
             K::MissingSeparator { found, .. } => with_found(error("expected `,`"), found, span),
+            K::ArmPatternSwallowed { swallowed } => error("expected `,`")
+                .with_secondary(swallowed, "read as part of the previous arm's value")
+                .with_note("`=>` can't follow a value, so this was meant to start the next arm"),
+            K::UnclosedInterpolation { open, found } => {
+                with_found(error("expected `}`").with_secondary(open, "unclosed `${`"), found, span)
+            }
 
             K::VisibilityNotAllowed { .. } => error("not allowed here"),
             K::SelfOutsideMethod => error("`self` parameter")
@@ -379,6 +411,9 @@ impl IntoDiagnostic for ParseError {
                 };
                 error(label).with_secondary(first, origin)
             }
+            K::EmptyInterpolation => error("no expression").with_help(
+                r"put an expression between the braces, or write `\${` for a literal `${`",
+            ),
 
             K::ImportNotAtTop => {
                 error("import after other declarations").with_help("move it to the top of the file")
@@ -387,6 +422,43 @@ impl IntoDiagnostic for ParseError {
             K::NonAsciiImportPath => error("non-ASCII name"),
         };
         builder.build()
+    }
+}
+
+/// The errors of one parse, ready to show: in source order, without the noise after an unterminated string or
+/// comment (which starts at `unterminated_at`), and with at most one missing terminator per position (see
+/// [`terminator_rank`]). At one position, missing terminators come first, best first: they explain the rest.
+pub(super) fn finalize(
+    mut errors: Vec<ParseError>,
+    unterminated_at: Option<usize>,
+) -> Vec<ParseError> {
+    if let Some(at) = unterminated_at {
+        errors.retain(|e| matches!(e.kind, ParseErrorKind::Unterminated(_)) || e.span.start < at);
+    }
+    errors.sort_by_key(|e| (e.span.start, terminator_rank(e).unwrap_or(u8::MAX)));
+    errors.dedup_by(|e, kept| {
+        e.span.start == kept.span.start
+            && terminator_rank(e).is_some()
+            && terminator_rank(kept).is_some()
+    });
+    errors
+}
+
+/// Where a missing terminator ranks among the errors at its position, best first; `None` for any other error.
+///
+/// A recovery that reports a missing terminator doesn't consume, so every enclosing construct reports its own
+/// at the same point, and only the best one is kept. An unclosed delimiter explains the rest: in `let v = { 1`,
+/// the `;` after `1` and after the `let` are only missing because the `}` is.
+fn terminator_rank(error: &ParseError) -> Option<u8> {
+    match error.kind {
+        ParseErrorKind::UnclosedDelimiter { .. } => Some(0),
+        ParseErrorKind::Expected {
+            expected: Expected::Token(_) | Expected::Name,
+            ..
+        }
+        | ParseErrorKind::MissingSeparator { .. }
+        | ParseErrorKind::ArmPatternSwallowed { .. } => Some(1),
+        _ => None,
     }
 }
 
@@ -406,10 +478,10 @@ fn describe(kind: TokenType) -> String {
         | TokenType::Number
         | TokenType::String
         | TokenType::RawString
-        | TokenType::PartialString
+        | TokenType::StringHead
         | TokenType::Eof
-        | TokenType::Unterminated(_)
         | TokenType::UnexpectedSymbolError => kind.to_string(),
+        _ if kind.unterminated().is_some() => kind.to_string(),
         _ => format!("`{kind}`"),
     }
 }

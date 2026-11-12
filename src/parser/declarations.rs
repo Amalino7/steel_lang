@@ -1,13 +1,15 @@
 //! Declarations (`let`, `func`, `extern func`, `struct`, `enum`, `impl`, `interface`).
 
 use crate::parser::ast::{
-    EnumDecl, FieldDecl, FnDecl, FnSig, ImplDecl, InterfaceDecl, LetDecl, MethodSig, Param,
+    EnumDecl, FieldDecl, FnDecl, FnSig, ImplDecl, InterfaceDecl, InterfaceMethod, LetDecl, Param,
     StructDecl, Variant, VariantPayload, Visibility,
 };
 use crate::parser::error::{Expected, ParenContext, ParseErrorKind};
-use crate::parser::lists::{Delim, ListSpec};
+use crate::parser::lists::{Delim, ListSpec, SequenceSpec};
+use crate::parser::recovery::{RecoveryPolicy, TOP_LEVEL_ONLY};
 use crate::parser::statements::StmtCtx;
-use crate::parser::types::TYPE_START;
+use crate::parser::token_set::{TokenSet, tokens};
+use crate::parser::types::{IDENT_FIRST, TYPE_FIRST};
 use crate::parser::{PResult, Parser, TokT};
 use crate::scanner::Span;
 
@@ -26,8 +28,11 @@ impl<'src> Parser<'src> {
         start: Span,
     ) -> PResult<LetDecl<'src>> {
         self.advance_kind(TokT::Let);
-        let binding = self.binding("`let`")?;
-        let ty = self.type_annotation()?;
+        let (binding, ty) = {
+            let mut p = self.awaiting(TokT::Equal);
+            let binding = p.binding("`let`")?;
+            (binding, p.type_annotation()?)
+        };
         self.expect(TokT::Equal, "variable binding")?;
         let value = self.expression()?;
         self.expect_semi("variable declaration")?;
@@ -63,7 +68,7 @@ impl<'src> Parser<'src> {
         context: FnContext,
     ) -> PResult<FnDecl<'src>> {
         self.advance_kind(TokT::Func);
-        let sig = self.func_signature(context)?;
+        let sig = self.awaiting(TokT::LeftBrace).func_signature(context)?;
         let body = self.block(StmtCtx::Body, "function signature")?.into_body();
         Ok(FnDecl {
             vis,
@@ -95,14 +100,13 @@ impl<'src> Parser<'src> {
     /// `name<G>(params): T`, after `func`. Accepts `self` anywhere and reports it where `context` doesn't allow it.
     fn func_signature(&mut self, context: FnContext) -> PResult<FnSig<'src>> {
         let name = self.expect_ident("`func`")?;
-        let generics = self.generic_params();
-        let open = self.expect(TokT::LeftParen, "function name")?.span;
-        let params = self.delimited_after(
-            open,
-            ListSpec::paren("parameter", &[TokT::Identifier, TokT::Self_]),
+        let generics = self.generic_params(TokT::LeftParen);
+        let params = self.expect_delimited(
+            ListSpec::new(Delim::Paren, "parameter", PARAM_FIRST),
+            "function name",
             Self::param,
-        );
-        self.validate_params(&params.items, context);
+        )?;
+        self.validate_params(params.items(), context);
         let ret = self.type_annotation()?;
         Ok(FnSig {
             name,
@@ -150,27 +154,23 @@ impl<'src> Parser<'src> {
     ) -> PResult<StructDecl<'src>> {
         self.advance_kind(TokT::Struct);
         let name = self.expect_ident("`struct`")?;
-        let generics = self.generic_params();
-        let open = self.expect(TokT::LeftBrace, "struct name")?.span;
-        let fields = self.delimited_after(
-            open,
-            ListSpec::brace("field", &[TokT::Identifier, TokT::Public]),
-            |p| {
-                let start = p.start_span();
-                let vis = p.visibility();
-                p.field_decl(vis, start)
-            },
-        );
+        let generics = self.generic_params(TokT::LeftBrace);
+        let fields = self.expect_delimited(STRUCT_FIELDS, "struct name", |p| {
+            let start = p.current.span;
+            let vis = p.visibility();
+            p.field_decl(vis, start)
+        })?;
         Ok(StructDecl {
             vis,
             name,
             generics,
-            fields: fields.items,
+            fields: fields.inner.items,
             span: self.span_from(start),
         })
     }
 
     fn field_decl(&mut self, vis: Visibility, start: Span) -> PResult<FieldDecl<'src>> {
+        self.misplaced_let("field", "fields are written `name: Type`, without `let`")?;
         let name = self.expect_ident("`{`")?;
         self.expect(TokT::Colon, "field name")?;
         let ty = self.type_ast()?;
@@ -189,53 +189,51 @@ impl<'src> Parser<'src> {
     ) -> PResult<EnumDecl<'src>> {
         self.advance_kind(TokT::Enum);
         let name = self.expect_ident("`enum`")?;
-        let generics = self.generic_params();
-        let open = self.expect(TokT::LeftBrace, "enum name")?.span;
-        let variants = self.delimited_after(
-            open,
-            ListSpec::brace("variant", &[TokT::Identifier, TokT::Public]),
-            Self::enum_variant,
-        );
+        let generics = self.generic_params(TokT::LeftBrace);
+        let variants = self.expect_delimited(ENUM_VARIANTS, "enum name", Self::enum_variant)?;
         Ok(EnumDecl {
             vis,
             name,
             generics,
-            variants: variants.items,
+            variants: variants.inner.items,
             span: self.span_from(start),
         })
     }
 
     fn enum_variant(&mut self) -> PResult<Variant<'src>> {
-        let start = self.start_span();
+        let start = self.current.span;
         let vis = self.visibility();
         self.forbid_visibility(vis, "enum variants are always as visible as the enum.");
+        self.misplaced_let(
+            "variant",
+            "variants are written `Name`, `Name(Type)` or `Name { field: Type }`",
+        )?;
         let name = self.expect_ident("`{`")?;
         let payload = match self.current.kind {
             TokT::LeftParen => {
-                let types =
-                    self.delimited(ListSpec::paren("payload type", TYPE_START), Self::type_ast);
-                if types.items.is_empty() && !types.failed {
+                let types = self.delimited(
+                    ListSpec::new(Delim::Paren, "payload type", TYPE_FIRST),
+                    Self::type_ast,
+                );
+                if types.empty_without_error() {
                     self.report(
                         ParseErrorKind::EmptyParens(ParenContext::VariantPayload),
                         types.span(),
                     );
                 }
-                VariantPayload::Tuple(types.items)
+                VariantPayload::Tuple(types.inner.items)
             }
             TokT::LeftBrace => {
-                let fields = self.delimited(
-                    ListSpec::brace("field", &[TokT::Identifier, TokT::Public]),
-                    |p| {
-                        let start = p.start_span();
-                        let vis = p.visibility();
-                        p.forbid_visibility(
-                            vis,
-                            "enum variant fields are always as visible as the enum.",
-                        );
-                        p.field_decl(Visibility::Private, start)
-                    },
-                );
-                VariantPayload::Struct(fields.items)
+                let fields = self.delimited(STRUCT_FIELDS, |p| {
+                    let start = p.current.span;
+                    let vis = p.visibility();
+                    p.forbid_visibility(
+                        vis,
+                        "enum variant fields are always as visible as the enum.",
+                    );
+                    p.field_decl(Visibility::Private, start)
+                });
+                VariantPayload::Struct(fields.inner.items)
             }
             _ => VariantPayload::Unit,
         };
@@ -248,25 +246,22 @@ impl<'src> Parser<'src> {
 
     pub(super) fn impl_block(&mut self, start: Span) -> PResult<ImplDecl<'src>> {
         self.advance_kind(TokT::Impl);
-        let generics = self.generic_params();
-        let target = self.expect_named_type("`impl`")?;
+        let generics = self.generic_params(TokT::LeftBrace);
+        let target = self.awaiting(TokT::LeftBrace).expect_named_type("`impl`")?;
 
         let mut interfaces = vec![];
         if self.try_consume(TokT::Colon) {
-            interfaces = self.separated(
-                &[TokT::LeftBrace],
-                "interface name",
-                &[TokT::Identifier],
-                |p| p.expect_named_type("`:`"),
-            );
-            if interfaces.is_empty() {
-                return Err(self.err_expected(TokT::Identifier, "`:`"));
+            let list = self.separated(TokT::LeftBrace, "interface name", IDENT_FIRST, |p| {
+                p.expect_named_type("`:`")
+            });
+            // Reported, not returned: the body still parses.
+            if list.empty_without_error() {
+                self.emit(self.err_missing(TokT::Identifier, "`:`"));
             }
+            interfaces = list.items;
         }
 
-        let open = self.expect(TokT::LeftBrace, "impl header")?.span;
-        let methods = self.sequence(&[TokT::RightBrace], Self::recover_item, Self::impl_item);
-        self.close_delimiter(open, Delim::Brace);
+        let (methods, _) = self.braced_sequence("impl header", MEMBERS, Self::impl_item)?;
 
         Ok(ImplDecl {
             generics,
@@ -278,12 +273,20 @@ impl<'src> Parser<'src> {
     }
 
     fn impl_item(&mut self) -> PResult<FnDecl<'src>> {
-        let start = self.start_span();
+        let start = self.current.span;
         let vis = self.visibility();
         match self.current.kind {
             TokT::Func => self.func_declaration(vis, start, FnContext::Method),
             TokT::Extern => self.extern_func_declaration(vis, start, FnContext::Method),
-            _ => Err(self.err_unexpected(Expected::Item("method"), None)),
+            _ => {
+                let error = self.err_unexpected(Expected::Item("method"), None);
+                Err(match self.current.kind {
+                    TokT::Let => error.with_note(
+                        "`let` isn't allowed in an `impl` block; declare the value at the top level",
+                    ),
+                    _ => error,
+                })
+            }
         }
     }
 
@@ -294,18 +297,16 @@ impl<'src> Parser<'src> {
     ) -> PResult<InterfaceDecl<'src>> {
         self.advance_kind(TokT::Interface);
         let name = self.expect_ident("`interface`")?;
-        let generics = self.generic_params();
-        let open = self.expect(TokT::LeftBrace, "interface name")?.span;
-        let methods = self.sequence(&[TokT::RightBrace], Self::recover_item, |p| {
-            let start = p.start_span();
+        let generics = self.generic_params(TokT::LeftBrace);
+        let (methods, _) = self.braced_sequence("interface name", MEMBERS, |p| {
+            let start = p.current.span;
             let vis = p.visibility();
             p.forbid_visibility(
                 vis,
                 "interface methods are always as visible as the interface.",
             );
             p.interface_method_sig(start)
-        });
-        self.close_delimiter(open, Delim::Brace);
+        })?;
         Ok(InterfaceDecl {
             vis,
             name,
@@ -315,15 +316,52 @@ impl<'src> Parser<'src> {
         })
     }
 
-    fn interface_method_sig(&mut self, start: Span) -> PResult<MethodSig<'src>> {
+    fn interface_method_sig(&mut self, start: Span) -> PResult<InterfaceMethod<'src>> {
         if !self.try_consume(TokT::Func) {
-            return Err(self.err_unexpected(Expected::Item("method signature"), None));
+            let error = self.err_unexpected(Expected::Item("method signature"), None);
+            return Err(match self.current.kind {
+                TokT::Let => error.with_note("variables aren't allowed in interfaces"),
+                _ => error,
+            });
         }
         let sig = self.func_signature(FnContext::Method)?;
+        if self.check(TokT::LeftBrace) {
+            let error = self.err_missing(TokT::Semicolon, "interface method signature");
+            return Err(error
+                .with_note("interface methods have no body; implement them in an `impl` block"));
+        }
         self.expect_semi("interface method signature")?;
-        Ok(MethodSig {
+        Ok(InterfaceMethod {
             sig,
             span: self.span_from(start),
         })
     }
+
+    /// `let` where a field or variant belongs (`struct A { let a: Int }`): reported with `note` and skipped, so the item
+    /// parses as if it weren't there. If the `}` before a real `let` is missing instead, the item fails later (at its
+    /// `=`) and the list reports the unclosed `{`: the two readings can't be told apart without looking past the type.
+    fn misplaced_let(&mut self, noun: &'static str, note: &'static str) -> PResult<()> {
+        if self.check(TokT::Let) {
+            let error = self.err_unexpected(Expected::Item(noun), None);
+            self.advance();
+            Err(error.with_note(note))
+        } else {
+            Ok(())
+        }
+    }
 }
+
+const PARAM_FIRST: TokenSet = tokens![Identifier, Self_];
+/// The body of an `impl` or `interface`.
+const MEMBERS: SequenceSpec = SequenceSpec::new(
+    tokens![Func, Extern, Public],
+    TOP_LEVEL_ONLY,
+    RecoveryPolicy::MEMBER,
+);
+/// FIRST set of a struct field or enum variant. `let` is accepted only to be reported and skipped
+/// ([`Parser::skip_misplaced_let`]): ending the list at it would turn `struct A { let a: Int }` into a cascade.
+const FIELD_FIRST: TokenSet = tokens![Identifier, Public, Let];
+const STRUCT_FIELDS: ListSpec = ListSpec::new(Delim::Brace, "field", FIELD_FIRST)
+    .semicolon_typo("fields are separated by `,`, not `;`");
+const ENUM_VARIANTS: ListSpec = ListSpec::new(Delim::Brace, "variant", FIELD_FIRST)
+    .semicolon_typo("variants are separated by `,`, not `;`");

@@ -1,10 +1,12 @@
-//! Statements: declaration/statement dispatch, the import header, and the one block parser shared by
-//! function bodies, `while`, `if`/`else`, match arms and block expressions.
+//! Statements: declaration/statement dispatch, and the block parser.
 
 use crate::parser::ast::{self, Expr, ExprKind, Stmt, Visibility};
 use crate::parser::declarations::FnContext;
 use crate::parser::error::ParseErrorKind;
-use crate::parser::lists::Delim;
+use crate::parser::expressions::EXPR_FIRST;
+use crate::parser::lists::SequenceSpec;
+use crate::parser::recovery::{RecoveryPolicy, STMT_KEYWORDS};
+use crate::parser::token_set::TokenSet;
 use crate::parser::{PResult, Parser, TokT};
 use crate::scanner::Span;
 
@@ -16,7 +18,7 @@ pub(super) struct Block<'src> {
 }
 
 impl<'src> Block<'src> {
-    /// For statement blocks (`allow_tail: false`), which never have a tail.
+    /// For [`StmtCtx::Body`] blocks, which never have a tail.
     pub fn into_body(self) -> ast::Block<'src> {
         debug_assert!(self.tail.is_none(), "statement block with a tail");
         ast::Block {
@@ -51,11 +53,12 @@ impl<'src> BlockItem<'src> {
     }
 }
 
+/// Where a statement appears: whether it may be `public`, or be a block's tail value.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum StmtCtx {
     TopLevel,
     Body,
-    Value,
+    ValueBlock,
 }
 
 impl<'src> Parser<'src> {
@@ -64,10 +67,9 @@ impl<'src> Parser<'src> {
         self.statement(StmtCtx::TopLevel).map(BlockItem::into_stmt)
     }
 
-    /// `public` is parsed here and passed to the declaration it prefixes; constructs that don't allow it report
-    /// it. Anything that isn't a declaration goes to [`Self::statement`] with `allow_tail`.
+    /// `public` is parsed here and passed to the declaration it prefixes.
     fn statement(&mut self, ctx: StmtCtx) -> PResult<BlockItem<'src>> {
-        let start = self.start_span();
+        let start = self.current.span;
         let mut vis = self.visibility();
         // A nested `public` is reported once, here, and not again by the construct it prefixes.
         if !ctx.allows_public() {
@@ -119,40 +121,42 @@ impl<'src> Parser<'src> {
         declaration.map(BlockItem::Stmt)
     }
 
-    /// An expression statement.
-    /// Constructs that *end* with `}` are considered one item and don't need `;`.
-    /// Everything else is `expression ;`.
-    /// With `allow_tail`, an expression directly before `}` is the block's value instead.
+    /// `expression ;`, where the `;` is optional after a block-like expression. With `allow_tail`, an expression directly
+    /// before `}` is the block's value instead.
     fn expr_statement(&mut self, allow_tail: bool) -> PResult<BlockItem<'src>> {
-        let needs_semi = !matches!(self.current.kind, TokT::LeftBrace | TokT::If | TokT::Match);
-        let expr = match self.current.kind {
-            TokT::LeftBrace => self.block_expr()?,
-            TokT::If => self.if_expr()?,
-            TokT::Match => self.match_expr()?,
-            _ => self.expression()?,
-        };
+        let (expr, block_like) = self.standalone_expr()?;
 
         if allow_tail && self.check(TokT::RightBrace) {
             return Ok(BlockItem::Tail(expr));
         }
 
-        if needs_semi {
-            self.expect_semi("expression")?;
-        } else {
+        if block_like {
             self.try_consume(TokT::Semicolon);
+        } else {
+            self.expect_semi("expression")?;
         }
         Ok(BlockItem::Stmt(Stmt::Expr(expr)))
     }
 
-    /// `{ stmt* tail? }`. Fails only if the current token isn't `{`. Errors inside are recovered per statement.
-    /// Function and `while` bodies pass `allow_tail: false`, since there a final expression without `;` is an
-    /// error.
+    /// For an expression that is a whole statement or `match` arm body.
+    /// A block like construct ends at the closer so it isn't fused to the next construct.
+    /// The `bool` says it was block-like, making the terminator optional.
+    /// Keep the `match` in sync with [`BLOCK_EXPR_FIRST`](crate::parser::expressions::BLOCK_EXPR_FIRST).
+    pub(super) fn standalone_expr(&mut self) -> PResult<(Expr<'src>, bool)> {
+        let expr = match self.current.kind {
+            TokT::LeftBrace => self.block_expr()?,
+            TokT::If => self.if_expr()?,
+            TokT::Match => self.match_expr()?,
+            _ => return Ok((self.expression()?, false)),
+        };
+        Ok((expr, true))
+    }
+
+    /// `{ stmt* tail? }`. Fails only if the `{` is missing; errors inside are recovered per statement. A tail is only
+    /// accepted with [`StmtCtx::ValueBlock`].
     pub(super) fn block(&mut self, stmt_ctx: StmtCtx, after: &'static str) -> PResult<Block<'src>> {
-        let open = self.expect(TokT::LeftBrace, after)?.span;
-        let mut items = self.sequence(&[TokT::RightBrace], Self::recover_stmt, |p| {
-            p.statement(stmt_ctx)
-        });
-        let close = self.close_delimiter(open, Delim::Brace);
+        let (mut items, span) =
+            self.braced_sequence(after, STATEMENTS, |p| p.statement(stmt_ctx))?;
         let tail = match items.pop() {
             Some(BlockItem::Tail(expr)) => Some(Box::new(expr)),
             other => {
@@ -161,15 +165,12 @@ impl<'src> Parser<'src> {
             }
         };
         let stmts = items.into_iter().map(BlockItem::into_stmt).collect();
-        Ok(Block {
-            stmts,
-            tail,
-            span: open.merge(close),
-        })
+        Ok(Block { stmts, tail, span })
     }
 
     pub(super) fn block_expr(&mut self) -> PResult<Expr<'src>> {
-        self.block(StmtCtx::Value, "block").map(Block::into_expr)
+        self.block(StmtCtx::ValueBlock, "block")
+            .map(Block::into_expr)
     }
 }
 
@@ -178,6 +179,13 @@ impl StmtCtx {
         self == Self::TopLevel
     }
     fn allows_tail(self) -> bool {
-        self == Self::Value
+        self == Self::ValueBlock
     }
 }
+
+/// Statements at top level or in a block: nothing ends them but their closer (or EOF).
+pub(super) const STATEMENTS: SequenceSpec = SequenceSpec::new(
+    STMT_KEYWORDS.union(EXPR_FIRST),
+    TokenSet::EMPTY,
+    RecoveryPolicy::STMT,
+);

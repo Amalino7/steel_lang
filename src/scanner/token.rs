@@ -16,14 +16,11 @@ impl<'src> Token<'src> {
             lexeme,
         }
     }
-}
 
-/// What an [`TokenType::Unterminated`] token failed to close.
-#[derive(Debug, Clone, Eq, PartialEq, Hash, Copy)]
-pub enum Unterminated {
-    String,
-    RawString,
-    BlockComment,
+    /// The line the token starts on. `span.line` is the line it ends on, which differs for a multi-line string.
+    pub fn start_line(&self) -> u32 {
+        self.span.line - self.lexeme.matches('\n').count() as u32
+    }
 }
 
 #[derive(Debug, Clone, Eq, PartialEq, Hash, Copy)]
@@ -70,9 +67,16 @@ pub enum TokenType {
 
     // Literals.
     Identifier,
-    String,        // Last part of a string or a full string.
-    PartialString, // String followed by ${...}
-    RawString,     // """..."""
+    /// A full string without interpolation: `"abc"`.
+    String,
+    /// `"a${`: the start of an interpolated string, up to and including its first `${`.
+    StringHead,
+    /// `}b${`: from the `}` that ends an interpolation through the `${` that opens the next one.
+    StringMid,
+    /// `}c"`: from the `}` that ends the last interpolation through the closing `"`.
+    StringTail,
+    /// `"""..."""`
+    RawString,
     Number,
 
     // Keywords.
@@ -103,10 +107,12 @@ pub enum TokenType {
     Pipe, // |
 
     // Reports errors.
-    /// A string or comment that runs to the end of the file. The span starts at its opener.
-    Unterminated(Unterminated),
+    UnterminatedString,
+    UnterminatedComment,
+    UnterminatedRawString,
     UnexpectedSymbolError,
 
+    // Must stay last and every variant fieldless: `TokenSet` is a bitset indexed by `kind as u32` (< 128).
     Eof,
 }
 
@@ -137,9 +143,27 @@ pub(crate) const KEYWORDS: &[(&str, TokenType)] = &[
     ("as", TokenType::As),
 ];
 
+/// What a lexer error token ran into the end of the file inside.
+#[derive(Debug, Clone, PartialEq, Copy)]
+pub enum Unterminated {
+    String,
+    RawString,
+    BlockComment,
+}
+
 impl TokenType {
     pub fn is_keyword(self) -> bool {
         KEYWORDS.iter().any(|&(_, kind)| kind == self)
+    }
+
+    /// The construct an unterminated-construct error token ran to EOF in, `None` for every other token.
+    pub fn unterminated(self) -> Option<Unterminated> {
+        match self {
+            TokenType::UnterminatedString => Some(Unterminated::String),
+            TokenType::UnterminatedRawString => Some(Unterminated::RawString),
+            TokenType::UnterminatedComment => Some(Unterminated::BlockComment),
+            _ => None,
+        }
     }
 }
 
@@ -170,7 +194,9 @@ impl Display for TokenType {
             TokenType::LessEqual => f.write_str("<="),
             TokenType::Identifier => f.write_str("identifier"),
             TokenType::String => f.write_str("string"),
-            TokenType::PartialString => f.write_str("partial string"),
+            TokenType::StringHead => f.write_str("string"),
+            // Shown where the parser stopped, which is the `}` that starts them.
+            TokenType::StringMid | TokenType::StringTail => f.write_str("}"),
             TokenType::RawString => f.write_str("raw string"),
             TokenType::Number => f.write_str("number"),
             TokenType::And => f.write_str("and"),
@@ -183,7 +209,9 @@ impl Display for TokenType {
             TokenType::False => f.write_str("false"),
             TokenType::Let => f.write_str("let"),
             TokenType::While => f.write_str("while"),
-            TokenType::Unterminated(_) => f.write_str("unterminated literal"),
+            TokenType::UnterminatedComment => f.write_str("unterminated comment"),
+            TokenType::UnterminatedString => f.write_str("unterminated string"),
+            TokenType::UnterminatedRawString => f.write_str("unterminated raw string"),
             TokenType::UnexpectedSymbolError => f.write_str("unexpected symbol"),
             TokenType::PlusEqual => f.write_str("+="),
             TokenType::MinusEqual => f.write_str("-="),

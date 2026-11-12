@@ -527,7 +527,7 @@ fn expr_node(expr: &Expr) -> Node {
             Node::list("unwrap", span).child(expr_node(operand))
         }
         // Literal parts stay wrapped: a bare `"a"` would read as a string literal inside the interpolation.
-        ExprKind::StringInterp(parts) => {
+        ExprKind::StringInterpolation(parts) => {
             Node::list("interp", span).children(parts.iter().map(|part| match part {
                 StringPart::Literal { value, span } => {
                     Node::list("text", *span).child(Node::atom("str", format!("{value:?}"), *span))

@@ -1,15 +1,16 @@
 //! Match patterns and the bindings they share with `let` destructuring.
 
+use crate::parser::token_set::{TokenSet, tokens};
 use crate::parser::{
     PResult, Parser, TokT,
     ast::{Binding, BindingKind, FieldBinding, Ident, Pattern, PatternKind},
-    error::{ParenContext, ParseError, ParseErrorKind},
-    lists::{ListSpec, ParsedList},
+    error::{Expected, ParenContext, ParseError, ParseErrorKind},
+    lists::{Delim, ListSpec, ParsedList},
 };
 
 impl<'src> Parser<'src> {
     pub(super) fn pattern(&mut self) -> PResult<Pattern<'src>> {
-        let start = self.start_span();
+        let start = self.current.span;
         if self.check(TokT::Identifier) && !self.check_next(TokT::Dot) {
             let name = self.advance_ident();
             let kind = if name.name == WILDCARD {
@@ -23,6 +24,9 @@ impl<'src> Parser<'src> {
             });
         }
 
+        if !self.check_any(PATTERN_FIRST) {
+            return Err(self.err_unexpected(Expected::Item("pattern"), None));
+        }
         let enum_name = self.try_ident();
         self.expect(TokT::Dot, "enum name")?;
         let variant = self.expect_ident("`.`")?;
@@ -40,7 +44,7 @@ impl<'src> Parser<'src> {
 
     /// `after` names what precedes the binding, for the "expected a name" error.
     pub(super) fn binding(&mut self, after: &'static str) -> PResult<Binding<'src>> {
-        let start = self.start_span();
+        let start = self.current.span;
         let kind = match self.current.kind {
             TokT::LeftParen => self.tuple_binding(),
             TokT::Identifier => {
@@ -49,7 +53,7 @@ impl<'src> Parser<'src> {
                     let fields = self.delimited(STRUCT_DESTRUCTURE, Self::field_binding);
                     BindingKind::Struct {
                         name,
-                        fields: fields.items,
+                        fields: fields.inner.items,
                     }
                 } else {
                     name_binding(name)
@@ -72,21 +76,21 @@ impl<'src> Parser<'src> {
         let open = self.advance().span;
 
         if self.at_field_binding() {
-            let fields = self.delimited_after(open, STRUCT_DESTRUCTURE, Self::field_binding);
+            let fields = self.delimited_opened(open, STRUCT_DESTRUCTURE, Self::field_binding);
             return Some(Binding {
                 span: variant.span.merge(fields.close),
                 kind: BindingKind::Struct {
                     name: variant,
-                    fields: fields.items,
+                    fields: fields.inner.items,
                 },
             });
         }
 
-        let mut bindings = self.delimited_after(open, TUPLE_DESTRUCTURE, Self::tuple_element);
+        let mut bindings = self.delimited_opened(open, TUPLE_DESTRUCTURE, Self::tuple_element);
 
-        match bindings.items.len() {
+        match bindings.items().len() {
             0 => {
-                if !bindings.failed {
+                if !bindings.inner.had_bad_item {
                     self.report(
                         ParseErrorKind::EmptyParens(ParenContext::PatternPayload),
                         bindings.span(),
@@ -94,17 +98,17 @@ impl<'src> Parser<'src> {
                 }
                 None
             }
-            1 => bindings.items.pop(),
+            1 => bindings.inner.items.pop(),
             _ => Some(Binding {
                 span: bindings.span(),
-                kind: BindingKind::Tuple(bindings.items),
+                kind: BindingKind::Tuple(bindings.inner.items),
             }),
         }
     }
 
     /// `field: binding`, or `: name` as shorthand for `name: name`.
     pub(super) fn field_binding(&mut self) -> PResult<FieldBinding<'src>> {
-        let start = self.start_span();
+        let start = self.current.span;
         let field = self.try_ident();
         self.expect(TokT::Colon, "field name")?;
         let binding = self.binding("`:`")?;
@@ -128,7 +132,7 @@ impl<'src> Parser<'src> {
     fn tuple_binding(&mut self) -> BindingKind<'src> {
         let elems = self.delimited(TUPLE_DESTRUCTURE, Self::tuple_element);
         self.validate_tuple(&elems, ParenContext::TuplePattern);
-        BindingKind::Tuple(elems.items)
+        BindingKind::Tuple(elems.inner.items)
     }
 
     fn tuple_element(&mut self) -> PResult<Binding<'src>> {
@@ -138,12 +142,12 @@ impl<'src> Parser<'src> {
     /// Parenthesised lists that are tuples: `()` is an error, and one item needs a trailing comma (`(x,)`), since
     /// `(x)` would be a grouping.
     pub(super) fn validate_tuple<T>(&mut self, list: &ParsedList<T>, context: ParenContext) {
-        if list.failed {
+        if list.inner.had_bad_item {
             return;
         }
-        let kind = match (list.items.len(), list.trailing) {
+        let kind = match (list.items().len(), list.inner.trailing_comma) {
             (0, _) => ParseErrorKind::EmptyParens(context),
-            (1, None) => ParseErrorKind::OneElementTuple(context),
+            (1, false) => ParseErrorKind::OneElementTuple(context),
             _ => return,
         };
         self.report(kind, list.span());
@@ -155,18 +159,24 @@ impl<'src> Parser<'src> {
     }
 }
 
+/// FIRST set of a pattern: a name or `_`, or a variant pattern (`E.V`, `.V`).
+pub(super) const PATTERN_FIRST: TokenSet = tokens![Identifier, Dot];
+
 /// FIRST set of a binding: the tokens `binding` accepts.
-pub const BINDING_START: &[TokT] = &[TokT::Identifier, TokT::LeftParen];
+const BINDING_FIRST: TokenSet = tokens![Identifier, LeftParen];
+
+/// FIRST set of a field binding: `key: binding` or `:name`.
+const FIELD_BINDING_FIRST: TokenSet = tokens![Identifier, Colon];
 
 /// `(key: binding, :name)` after a struct or variant name. Shared by `let` destructuring and match patterns.
-pub const STRUCT_DESTRUCTURE: ListSpec =
-    ListSpec::paren("field binding", &[TokT::Identifier, TokT::Colon]);
+const STRUCT_DESTRUCTURE: ListSpec =
+    ListSpec::new(Delim::Paren, "field binding", FIELD_BINDING_FIRST);
 
 /// `(a, b)`: a parenthesised list of bindings. Shared by tuple `let` destructuring and variant payloads.
-pub const TUPLE_DESTRUCTURE: ListSpec = ListSpec::paren("binding", BINDING_START);
+const TUPLE_DESTRUCTURE: ListSpec = ListSpec::new(Delim::Paren, "binding", BINDING_FIRST);
 
 /// The name that matches anything and binds nothing.
-pub const WILDCARD: &str = "_";
+const WILDCARD: &str = "_";
 
 /// `x`, or the wildcard for `_`.
 fn name_binding(name: Ident<'_>) -> BindingKind<'_> {

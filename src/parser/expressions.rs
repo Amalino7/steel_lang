@@ -1,43 +1,46 @@
 //! Expressions: precedence climbing from assignment down to `primary`, postfix chains (calls, indexing, field
-//! access, turbofish), literals, collections, lambdas and string interpolation.
+//! access, turbofish), literals, collections, and lambdas. String literals
+//! with escapes or interpolation are in `strings.rs`.
 
 use crate::parser::ast::{
     BinaryOp, CallArg, Expr, ExprKind, Ident, LambdaParam, Literal, LogicalOp, MapEntry, Member,
-    Spanned, StringPart, UnaryOp,
+    Spanned, UnaryOp,
 };
 use crate::parser::error::{Expected, NumberError, ParenContext, ParseErrorKind};
 use crate::parser::lists::{Delim, ListSpec};
-use crate::parser::literals::{
-    parse_number, process_escapes, process_raw_string, strip_underscores,
-};
+use crate::parser::literals::{parse_number, process_raw_string, strip_underscores};
+use crate::parser::token_set::{TokenSet, tokens};
+use crate::parser::types::IDENT_FIRST;
 use crate::parser::{PResult, Parser, TokT};
 use crate::scanner::Span;
-use crate::scanner::token::Token;
-use std::ops::Range;
+
+/// Block-like expressions: they end at their `}`, so standing alone (a statement, a match arm body) they need no
+/// terminator and take no postfix or operator after them (see [`Parser::standalone_expr`]).
+pub(super) const BLOCK_EXPR_FIRST: TokenSet = tokens![LeftBrace, If, Match];
+
+/// Expressions that read as statements: the block-like ones and `return`. In a list, one of them at the start of a
+/// line is not taken as an item with its `,` forgotten; the list ends there (see `RESTART_AT_LINE_START`).
+pub(super) const STMT_LIKE_EXPR_FIRST: TokenSet = BLOCK_EXPR_FIRST.with(TokT::Return);
 
 /// FIRST set of an expression: the prefix operators `unary` takes plus every token `primary` dispatches on.
 /// Keep it in sync with both. A token outside it can't begin an expression.
-pub(super) const EXPR_START: &[TokT] = &[
-    TokT::Bang,
-    TokT::Minus,
-    TokT::Try,
-    TokT::True,
-    TokT::False,
-    TokT::Nil,
-    TokT::Number,
-    TokT::String,
-    TokT::PartialString,
-    TokT::RawString,
-    TokT::Identifier,
-    TokT::Self_,
-    TokT::LeftBracket,
-    TokT::LeftParen,
-    TokT::LeftBrace,
-    TokT::If,
-    TokT::Match,
-    TokT::Pipe,
-    TokT::Return,
-];
+pub(super) const EXPR_FIRST: TokenSet = STMT_LIKE_EXPR_FIRST.union(tokens![
+    Bang,
+    Minus,
+    Try,
+    True,
+    False,
+    Nil,
+    Number,
+    String,
+    StringHead,
+    RawString,
+    Identifier,
+    Self_,
+    LeftBracket,
+    LeftParen,
+    Pipe,
+]);
 
 impl<'src> Parser<'src> {
     pub(crate) fn expression(&mut self) -> PResult<Expr<'src>> {
@@ -166,7 +169,7 @@ impl<'src> Parser<'src> {
     /// One left-associative binary precedence level: `next (op next)*` for `op` in `ops`.
     fn binary_level(
         &mut self,
-        ops: &[TokT],
+        ops: TokenSet,
         next: impl Fn(&mut Self) -> PResult<Expr<'src>>,
     ) -> PResult<Expr<'src>> {
         let mut expr = next(self)?;
@@ -203,31 +206,23 @@ impl<'src> Parser<'src> {
     }
 
     fn equality(&mut self) -> PResult<Expr<'src>> {
-        self.binary_level(&[TokT::EqualEqual, TokT::BangEqual], Self::comparison)
+        self.binary_level(tokens![EqualEqual, BangEqual], Self::comparison)
     }
 
     fn comparison(&mut self) -> PResult<Expr<'src>> {
-        self.binary_level(
-            &[
-                TokT::Greater,
-                TokT::GreaterEqual,
-                TokT::Less,
-                TokT::LessEqual,
-            ],
-            Self::term,
-        )
+        self.binary_level(tokens![Greater, GreaterEqual, Less, LessEqual], Self::term)
     }
 
     fn term(&mut self) -> PResult<Expr<'src>> {
-        self.binary_level(&[TokT::Minus, TokT::Plus], Self::factor)
+        self.binary_level(tokens![Minus, Plus], Self::factor)
     }
 
     fn factor(&mut self) -> PResult<Expr<'src>> {
-        self.binary_level(&[TokT::Star, TokT::Slash, TokT::Percent], Self::unary)
+        self.binary_level(tokens![Star, Slash, Percent], Self::unary)
     }
 
     fn unary(&mut self) -> PResult<Expr<'src>> {
-        let start = self.start_span();
+        let start = self.current.span;
         let op = match self.current.kind {
             TokT::Bang => UnaryOp::Not,
             TokT::Minus => UnaryOp::Negate,
@@ -271,7 +266,7 @@ impl<'src> Parser<'src> {
 
     /// `expr is Variant`.
     fn type_test(&mut self) -> PResult<Expr<'src>> {
-        let expr = self.call()?;
+        let expr = self.postfix()?;
         if self.try_consume(TokT::Is) {
             let variant = self.expect_ident("`is`")?;
             let span = expr.span.merge(variant.span);
@@ -288,16 +283,16 @@ impl<'src> Parser<'src> {
 
     /// `primary` followed by any chain of calls, indexing, field/tuple access, turbofish and `!`. Each link's
     /// span runs from the start of the chain to its own last token.
-    fn call(&mut self) -> PResult<Expr<'src>> {
+    fn postfix(&mut self) -> PResult<Expr<'src>> {
         let mut expr = self.primary()?;
         loop {
             let start = expr.span;
             let (kind, end) = match self.current.kind {
                 TokT::LeftParen | TokT::QuestionParen => {
                     let open = self.advance();
-                    let args = self.delimited_after(
+                    let args = self.delimited_opened(
                         open.span,
-                        ListSpec::paren("argument", EXPR_START),
+                        ListSpec::new(Delim::Paren, "argument", EXPR_FIRST),
                         Self::call_arg,
                     );
                     let end = args.close;
@@ -362,8 +357,7 @@ impl<'src> Parser<'src> {
     /// `[index]`, starting at the `[`. Returns the kind and the span of the `]`.
     fn index(&mut self, object: Expr<'src>, safe: Option<Span>) -> PResult<(ExprKind<'src>, Span)> {
         let open = self.advance_kind(TokT::LeftBracket).span;
-        let index = self.expression()?;
-        let close = self.close_delimiter(open, Delim::Bracket);
+        let (index, close) = self.enclosed(open, Delim::Bracket, Self::expression)?;
         let kind = ExprKind::Index {
             object: object.boxed(),
             safe,
@@ -448,7 +442,7 @@ impl<'src> Parser<'src> {
                     token.span,
                 ))
             }
-            TokT::PartialString => self.string_interp(),
+            TokT::StringHead => Ok(self.string_interpolation()),
             TokT::Identifier | TokT::Self_ => {
                 let token = self.advance();
                 let name = Ident {
@@ -473,33 +467,22 @@ impl<'src> Parser<'src> {
         Expr::new(ExprKind::Literal(literal), self.advance().span)
     }
 
-    /// The text of `token` in `range` (byte offsets into its lexeme) with escapes processed. A bad escape is
-    /// reported on the escape sequence and leaves the raw text.
-    fn escaped(&mut self, token: Token<'src>, range: Range<usize>) -> String {
-        let raw = &token.lexeme[range.clone()];
-        process_escapes(raw).unwrap_or_else(|(error, at)| {
-            let span = token
-                .span
-                .sub_span(range.start + at.start..range.start + at.end);
-
-            self.report(ParseErrorKind::InvalidEscape(error), span);
-            raw.to_string()
-        })
-    }
-
     /// `(e)` is a grouping, `(e,)` and `(a, b)` are tuples, and `()` is an error.
     fn grouping_or_tuple(&mut self) -> Expr<'src> {
-        let mut list = self.delimited(ListSpec::paren("expression", EXPR_START), Self::expression);
+        let mut list = self.delimited(
+            ListSpec::new(Delim::Paren, "expression", EXPR_FIRST),
+            Self::expression,
+        );
         let span = list.span();
-        let kind = match (list.items.len(), list.trailing) {
+        let kind = match (list.items().len(), list.inner.trailing_comma) {
             (0, _) => {
-                if !list.failed {
+                if list.empty_without_error() {
                     self.report(ParseErrorKind::EmptyParens(ParenContext::Expression), span);
                 }
                 ExprKind::Error
             }
-            (1, None) => ExprKind::Grouping(list.items.pop().expect("one item").boxed()),
-            _ => ExprKind::Tuple(list.items),
+            (1, false) => ExprKind::Grouping(list.inner.items.pop().expect("one item").boxed()),
+            _ => ExprKind::Tuple(list.inner.items),
         };
         Expr::new(kind, span)
     }
@@ -514,8 +497,10 @@ impl<'src> Parser<'src> {
             return Expr::new(ExprKind::Map(vec![]), self.span_from(open));
         }
 
-        let items =
-            self.delimited_after(open, ListSpec::bracket("list element", EXPR_START), |p| {
+        let items = self.delimited_opened(
+            open,
+            ListSpec::new(Delim::Bracket, "list element", EXPR_FIRST),
+            |p| {
                 let key = p.expression()?;
                 let value = if p.try_consume(TokT::Colon) {
                     Some(p.expression()?)
@@ -523,17 +508,18 @@ impl<'src> Parser<'src> {
                     None
                 };
                 Ok((key, value))
-            });
+            },
+        );
         let span = items.span();
 
-        let (first, is_map) = match items.items.first() {
+        let (first, is_map) = match items.inner.items.first() {
             Some((key, Some(value))) => (key.span.merge(value.span), true),
             Some((key, None)) => (key.span, false),
             None => (open, false),
         };
         let mut entries = vec![];
         let mut elements = vec![];
-        for (key, value) in items.items {
+        for (key, value) in items.inner.items {
             match (is_map, value) {
                 (true, Some(value)) => entries.push(MapEntry { key, value }),
                 (false, None) => elements.push(key),
@@ -555,70 +541,25 @@ impl<'src> Parser<'src> {
     }
 
     fn lambda(&mut self) -> PResult<Expr<'src>> {
-        let start = self.start_span();
-        let params = self.delimited(ListSpec::pipe("parameter", &[TokT::Identifier]), |p| {
-            let name = p.expect_ident("`|`")?;
-            let ty = p.type_annotation()?;
-            Ok(LambdaParam { name, ty })
-        });
-        let ret = self.type_annotation()?.map(Box::new);
+        let start = self.current.span;
+        let (params, ret) = {
+            let mut p = self.awaiting(TokT::LeftBrace);
+            let params = p.delimited(ListSpec::new(Delim::Pipe, "parameter", IDENT_FIRST), |p| {
+                let name = p.expect_ident("`|`")?;
+                let ty = p.type_annotation()?;
+                Ok(LambdaParam { name, ty })
+            });
+            (params.into_ast(), p.type_annotation()?.map(Box::new))
+        };
         let body = self.expression()?;
         Ok(Expr::new(
             ExprKind::Lambda {
-                params: params.into_ast(),
+                params,
                 ret,
                 body: body.boxed(),
             },
             self.span_from(start),
         ))
-    }
-
-    /// From a `PartialString` through the `String` that closes it, collecting literal parts and `${expr}`
-    /// segments. Empty literal parts are left out.
-    fn string_interp(&mut self) -> PResult<Expr<'src>> {
-        let start = self.start_span();
-        let first = self.advance_kind(TokT::PartialString);
-
-        let mut parts: Vec<StringPart<'src>> = Vec::new();
-        // PartialString lexeme: `"<content>` (opening quote, then raw content up to `${`).
-        self.string_part(&mut parts, first, 1..first.lexeme.len());
-        loop {
-            parts.push(StringPart::Expr(self.expression()?));
-
-            if self.check(TokT::String) {
-                // String lexeme: `<content>"`.
-                let end = self.advance();
-                self.string_part(&mut parts, end, 0..end.lexeme.len() - 1);
-                return Ok(Expr::new(
-                    ExprKind::StringInterp(parts),
-                    self.span_from(start),
-                ));
-            } else if self.check(TokT::PartialString) {
-                let mid = self.advance();
-                self.string_part(&mut parts, mid, 0..mid.lexeme.len());
-            } else {
-                return Err(self.err_unexpected(
-                    Expected::Token(TokT::RightBrace),
-                    Some("interpolated expression"),
-                ));
-            }
-        }
-    }
-
-    /// Pushes the text of `token` in `range` as a literal part, unless it is empty.
-    fn string_part(
-        &mut self,
-        parts: &mut Vec<StringPart<'src>>,
-        token: Token<'src>,
-        range: Range<usize>,
-    ) {
-        let value = self.escaped(token, range.clone());
-        if !value.is_empty() {
-            parts.push(StringPart::Literal {
-                value,
-                span: token.span.sub_span(range),
-            });
-        }
     }
 }
 

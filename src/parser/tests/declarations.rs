@@ -145,3 +145,60 @@ fn test_declaration_spans() {
     );
     assert_span("func f(a: number, b: string) {}", "func/param[1]/name", "b");
 }
+
+// Misplaced tokens in declaration bodies: reported with a note, and the body goes on.
+
+#[test]
+fn test_let_before_a_field_is_reported_and_skipped() {
+    let source = "struct A {\n    a: Int,\n    let b: Int,\n}\nlet y = 1 +;";
+    assert_parse_errors(source, &[("E1010", "3:5"), ("E1010", "5:12")]);
+    assert_error_note(source, "without `let`");
+    assert_parse_errors("enum E { let A, B }", &[("E1010", "1:10")]);
+}
+
+#[test]
+fn test_let_after_an_unclosed_struct_is_read_as_a_field() {
+    // Ambiguous without looking past the type: taken as a misplaced field, so the `=` fails it.
+    assert_parse_errors(
+        "struct A {\n    a: Int,\nlet x = 1;",
+        &[("E1010", "3:1"), ("E1012", "3:10"), ("E1010", "3:10")],
+    );
+}
+
+#[test]
+fn test_semicolon_between_fields_or_variants_is_a_mistyped_comma() {
+    let source = "struct A { a: Int; b: Int }";
+    assert_parse_errors(source, &[("E1010", "1:18")]);
+    assert_error_note(source, "separated by `,`");
+    assert_parse_errors("struct A { a: Int; }", &[("E1010", "1:18")]);
+    assert_parse_errors(
+        "enum E { A; B { x: Int; y: Int } }",
+        &[("E1010", "1:11"), ("E1010", "1:23")],
+    );
+}
+
+#[test]
+fn test_semicolon_in_an_argument_list_still_ends_it() {
+    assert_parse_errors(
+        "let x = foo(a; b);",
+        &[("E1012", "1:14"), ("E1010", "1:17")],
+    );
+}
+
+#[test]
+fn test_let_in_an_impl_or_interface_body_has_a_note() {
+    let source = "impl Foo {\n    let x = 1;\n    func a() {}\n}";
+    assert_parse_errors(source, &[("E1010", "2:5")]);
+    assert_error_note(source, "isn't allowed in an `impl` block");
+    assert_error_note(
+        "interface I {\n    let x = 1;\n}",
+        "variables aren't allowed in interfaces",
+    );
+}
+
+#[test]
+fn test_interface_method_with_a_body_has_a_note() {
+    let source = "interface I {\n    func f(self) { 1 }\n    func g(self);\n}";
+    assert_parse_errors(source, &[("E1010", "2:18")]);
+    assert_error_note(source, "have no body");
+}

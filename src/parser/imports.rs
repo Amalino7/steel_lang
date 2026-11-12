@@ -2,19 +2,23 @@ use crate::parser::TokT;
 use crate::parser::ast::{Import, ImportKind, ImportTree};
 use crate::parser::error::ParseErrorKind;
 use crate::parser::lists::{Delim, ListSpec};
+use crate::parser::recovery::RecoveryPolicy;
+use crate::parser::types::IDENT_FIRST;
 use crate::parser::{PResult, Parser};
 
 impl<'src> Parser<'src> {
-    /// Parses the import header: every leading `import`. A malformed import is reported and skipped, so the
-    /// well-formed ones around it are still returned.
+    /// Parses every leading `import`, skipping malformed ones.
+    ///
+    /// The resolver also calls this on a throwaway parser to find dependencies. Dropping its errors is fine, since the full
+    /// [`Parser::parse`] reports them again.
     pub fn parse_imports(&mut self) -> Vec<Import<'src>> {
         let mut imports = vec![];
         while self.at_import() {
             match self.header_import() {
                 Ok(import) => imports.push(import),
                 Err(e) => {
-                    self.errors.push(e);
-                    self.recover_top_level();
+                    self.emit(e);
+                    self.sync(RecoveryPolicy::STMT);
                 }
             }
         }
@@ -44,7 +48,7 @@ impl<'src> Parser<'src> {
     /// `top_level` trees (the ones directly after `import`) must name an item: `module/item`.
     /// Trees inside a `{ }` group may be a bare item.
     fn import_tree(&mut self, top_level: bool) -> PResult<ImportTree<'src>> {
-        let start = self.start_span();
+        let start = self.current.span;
         let mut path = vec![self.expect_ident("import")?];
 
         let mut after_slash = false;
@@ -59,27 +63,26 @@ impl<'src> Parser<'src> {
 
         let kind = if self.check(TokT::LeftBrace) {
             if !after_slash {
-                return Err(self.err_expected(TokT::Slash, "module path"));
+                return Err(self.err_missing(TokT::Slash, "module path"));
             }
             let open = self.advance().span;
-            if self.try_consume(TokT::Star) {
-                let star = self.previous.span;
-                self.close_delimiter(open, Delim::Brace);
+            if self.check(TokT::Star) {
+                let (star, _) = self.enclosed(open, Delim::Brace, |p| Ok(p.advance().span))?;
                 ImportKind::Wildcard(star)
             } else {
-                let group = self.delimited_after(
+                let group = self.delimited_opened(
                     open,
-                    ListSpec::brace("import", &[TokT::Identifier]),
+                    ListSpec::new(Delim::Brace, "import", IDENT_FIRST),
                     |p| p.import_tree(false),
                 );
-                if group.items.is_empty() && !group.failed {
+                if group.empty_without_error() {
                     self.report(ParseErrorKind::EmptyImportGroup, group.span());
                 }
                 ImportKind::Group(group.into_ast())
             }
         } else {
             if top_level && path.len() < 2 {
-                return Err(self.err_expected(TokT::Slash, "module name (`module/item`)"));
+                return Err(self.err_missing(TokT::Slash, "module name (`module/item`)"));
             }
             let name = path.pop().expect("path starts with an identifier");
             if self.try_consume(TokT::As) {

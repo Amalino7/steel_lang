@@ -23,6 +23,8 @@ struct InterpolationFrame {
     /// Tracks `{` depth inside a `${...}` expression so that `}` inside
     /// nested blocks does not close the interpolation.
     brace_depth: usize,
+    /// Offset of the opening `"` of the string the interpolation belongs to.
+    owner: usize,
 }
 
 impl<'src> Scanner<'src> {
@@ -53,6 +55,14 @@ impl<'src> Scanner<'src> {
 
         self.start = self.current;
         if self.is_at_end() {
+            // Still inside `${…}`: the string that opened it never ends, unless something inside it (a raw string
+            // or comment) already reported running into the end.
+            if let Some(frame) = self.context_stack.last() {
+                if self.prev_type.and_then(TokenType::unterminated).is_none() {
+                    return self.unterminated_string(frame.owner);
+                }
+                self.context_stack.clear();
+            }
             let span = Span::new(self.current, self.current, self.line, self.file_id);
             return Token::new(TokenType::Eof, span, "end");
         }
@@ -70,10 +80,10 @@ impl<'src> Scanner<'src> {
             '}' => {
                 if let Some(frame) = self.context_stack.last_mut() {
                     if frame.brace_depth == 0 {
+                        // The `}` starts the rest of the string, so whitespace after it stays string text.
+                        let owner = frame.owner;
                         self.context_stack.pop();
-                        // Exclude the `}` from the continuation lexeme.
-                        self.start = self.current;
-                        self.string()
+                        self.string(owner, true)
                     } else {
                         frame.brace_depth -= 1;
                         self.make_token(TokenType::RightBrace)
@@ -139,7 +149,7 @@ impl<'src> Scanner<'src> {
                     self.advance(); // third "
                     self.raw_string()
                 } else {
-                    self.string()
+                    self.string(self.start, false)
                 }
             }
             //A digit right after `.`/`?.` starts a tuple index instead of a number literal.
@@ -163,9 +173,6 @@ impl<'src> Scanner<'src> {
     }
     pub fn is_at_end(&self) -> bool {
         self.current >= self.src.len()
-    }
-    fn unterminated(&self, what: Unterminated) -> Token<'src> {
-        self.make_token(TokenType::Unterminated(what))
     }
     fn advance(&mut self) -> char {
         let char = self.peek_char();
@@ -217,7 +224,7 @@ impl<'src> Scanner<'src> {
                         self.advance();
                     }
                     if depth > 0 {
-                        return Some(self.unterminated(Unterminated::BlockComment));
+                        return Some(self.make_token(TokenType::UnterminatedComment));
                     }
                 }
                 '/' if self.peek_next_char() == '/' => {
@@ -230,32 +237,44 @@ impl<'src> Scanner<'src> {
         }
     }
 
-    /// Scans a regular (non-raw) string starting just after the opening `"`.
-    /// Returns `String` when it is the final piece, or `PartialString`
-    /// when `${` is encountered (leaving `current` past `${`).
-    fn string(&mut self) -> Token<'src> {
+    /// Scans one piece of a regular (non-raw) string, from just after its opening `"` (or, with `rest`, from the
+    /// `}` that ends an interpolation of `owner`) to the closing `"` or through the next `${`, which opens an
+    /// interpolation. An unterminated piece is reported from `owner`, the string's opening `"`.
+    fn string(&mut self, owner: usize, rest: bool) -> Token<'src> {
         loop {
             if self.is_at_end() {
-                return self.unterminated(Unterminated::String);
+                return self.unterminated_string(owner);
             }
-            let c = self.peek_char();
-            match c {
+            match self.peek_char() {
                 '"' => {
                     self.advance();
-                    return self.make_token(TokenType::String);
+                    let kind = if rest {
+                        TokenType::StringTail
+                    } else {
+                        TokenType::String
+                    };
+                    return self.make_token(kind);
                 }
                 '\\' => {
                     self.advance();
-                    self.advance(); // escaped character - skip without interpretation
+                    // The escaped character is skipped uninterpreted, but a newline still counts as a line.
+                    if !matches!(self.peek_char(), '\n' | '\0') {
+                        self.advance();
+                    }
                 }
                 '$' if self.peek_next_char() == '{' => {
-                    // Emit the content up to (not including) `${`.
-                    let token = self.make_token(TokenType::PartialString);
                     self.advance(); // $
                     self.advance(); // {
-                    self.context_stack
-                        .push(InterpolationFrame { brace_depth: 0 });
-                    return token;
+                    self.context_stack.push(InterpolationFrame {
+                        brace_depth: 0,
+                        owner,
+                    });
+                    let kind = if rest {
+                        TokenType::StringMid
+                    } else {
+                        TokenType::StringHead
+                    };
+                    return self.make_token(kind);
                 }
                 '\n' => {
                     self.advance();
@@ -268,11 +287,22 @@ impl<'src> Scanner<'src> {
         }
     }
 
+    /// The end of the file inside a string whose opening `"` is at `owner`. Every string and interpolation still
+    /// open is inside the outermost string, so that one is reported, once.
+    fn unterminated_string(&mut self, owner: usize) -> Token<'src> {
+        self.start = self
+            .context_stack
+            .first()
+            .map_or(owner, |frame| frame.owner);
+        self.context_stack.clear();
+        self.make_token(TokenType::UnterminatedString)
+    }
+
     /// Scans a raw string `"""..."""`.  No escape processing, no interpolation.
     fn raw_string(&mut self) -> Token<'src> {
         loop {
             if self.is_at_end() {
-                return self.unterminated(Unterminated::RawString);
+                return self.make_token(TokenType::UnterminatedRawString);
             }
             let c = self.advance();
             if c == '\n' {
@@ -449,6 +479,60 @@ mod tests {
             token_types("1.abs"),
             [TokenType::Number, TokenType::Dot, TokenType::Identifier]
         );
+    }
+
+    #[test]
+    fn test_interpolated_string_pieces() {
+        use TokenType as T;
+        let src = r#""a${x}b${ y }c""#;
+        assert_eq!(
+            token_types(src),
+            [
+                T::StringHead,
+                T::Identifier,
+                T::StringMid,
+                T::Identifier,
+                T::StringTail
+            ]
+        );
+        assert_eq!(lexemes(src), [r#""a${"#, "x", "}b${", "y", r#"}c""#]);
+        // Whitespace right after `}` is string text, not skipped.
+        assert_eq!(lexemes(r#""${x}  ""#).last(), Some(&r#"}  ""#));
+    }
+
+    #[test]
+    fn test_braces_inside_interpolation_are_tracked() {
+        use TokenType as T;
+        assert_eq!(
+            token_types(r#""${ {1} }""#),
+            [
+                T::StringHead,
+                T::LeftBrace,
+                T::Number,
+                T::RightBrace,
+                T::StringTail
+            ]
+        );
+    }
+
+    #[test]
+    fn test_nested_strings_may_span_lines() {
+        use TokenType as T;
+        assert_eq!(
+            token_types("\"${\"a\nb\"}\""),
+            [T::StringHead, T::String, T::StringTail]
+        );
+    }
+
+    #[test]
+    fn test_eof_inside_interpolation_is_an_unterminated_string() {
+        let mut scanner = Scanner::new("\"a${ 1 +", FileId(0));
+        let kinds: Vec<_> = std::iter::from_fn(|| Some(scanner.next_token()))
+            .take_while(|t| t.kind != TokenType::Eof)
+            .collect();
+        let last = kinds.last().unwrap();
+        assert_eq!(last.kind, TokenType::UnterminatedString);
+        assert_eq!(last.span.start, 0);
     }
 
     #[test]

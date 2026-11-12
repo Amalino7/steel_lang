@@ -1,65 +1,13 @@
 //! The untyped AST: what the parser produces and the resolver (imports) and typechecker (everything else) read.
 //!
 //! Rules every node follows:
-//! - **Spans are stored, never guessed.** Each node records the full source text it was parsed from, keywords,
-//!   delimiters and terminators included (`let x = 1;` covers the `let` and the `;`). Expressions and types are
-//!   `{ kind, span }`; statements, declarations and their parts carry a `span` field.
+//! - **Precise spans** - the exact spans are stored not approximated.
 //! - **Fields are in source order**, broadest first: `vis, name, generics, params, ret, body`.
-//! - **No tokens.** Names are [`Ident`], operators [`Spanned`] enums; later phases never see `TokenType`.
+//! - **No tokens.** Names are [`Ident`], operators [`Spanned`] enums, so later phases never see `TokenType`.
 //! - **No placeholders.** An omitted annotation is `None`, `_` is `Wildcard`, a bare `return` has no value.
-//!
-//! The span to use in a diagnostic depends on what it is about (see `docs/features/parser-improvements`):
-//! a name → `ident.span`; a value's type → `expr.span`; arguments → `args.span()` (or `args.close` for a
-//! missing one); a declaration as context → `header_span()`; an operator → `op.span`.
 
 use crate::scanner::Span;
-
-/// A name as written in the source: `x`, `Point`, `self`.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Ident<'src> {
-    pub name: &'src str,
-    pub span: Span,
-}
-
-/// A value with the span of the source text it came from, for operators.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Spanned<T> {
-    pub node: T,
-    pub span: Span,
-}
-
-/// A delimited list, `( … )`, `< … >` or `| … |`, with the spans of its delimiters. `close` is a zero-width
-/// point after the last token when the closer was missing (which is then a reported error).
-#[derive(Clone, Debug, PartialEq)]
-pub struct Delimited<T> {
-    pub open: Span,
-    pub items: Vec<T>,
-    pub close: Span,
-}
-
-impl<T> Delimited<T> {
-    /// From the opener through the closer.
-    pub fn span(&self) -> Span {
-        self.open.merge(self.close)
-    }
-}
-
-/// `public`, or nothing. `Public` keeps the keyword's span for visibility diagnostics.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Visibility {
-    Private,
-    Public(Span),
-}
-
-impl Visibility {
-    pub fn is_public(self) -> bool {
-        matches!(self, Visibility::Public(_))
-    }
-}
-
-// ---------------------------------------------------------------------------------------------------------------
-// Files and imports
-// ---------------------------------------------------------------------------------------------------------------
+use std::fmt::Display;
 
 /// A parsed source file: the import header, then the top-level statements and declarations.
 #[derive(Clone, Debug, PartialEq)]
@@ -100,10 +48,6 @@ pub enum ImportKind<'src> {
     Wildcard(Span),
 }
 
-// ---------------------------------------------------------------------------------------------------------------
-// Statements and declarations
-// ---------------------------------------------------------------------------------------------------------------
-
 /// A statement in a block or at top level. Declarations are statements: whether one is allowed where it
 /// appears (`struct` inside a function) is the typechecker's decision. The declarations are boxed, so a
 /// statement stays as small as an expression.
@@ -135,25 +79,27 @@ impl Stmt<'_> {
     }
 }
 
-/// `{ stmt* }`: a function or `while` body. Unlike a block *expression* it has no value, so it can't end in a
-/// tail expression.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Block<'src> {
-    pub stmts: Vec<Stmt<'src>>,
-    /// From `{` through `}`.
-    pub span: Span,
-}
-
 /// `public let (x, y): (number, number) = point;`
 #[derive(Clone, Debug, PartialEq)]
 pub struct LetDecl<'src> {
     pub vis: Visibility,
     pub binding: Binding<'src>,
-    /// `None` when omitted: the type is inferred from `value`.
     pub ty: Option<TypeAst<'src>>,
     pub value: Expr<'src>,
-    /// From `public`/`let` through `;`.
     pub span: Span,
+}
+
+/// `public`, or nothing. `Public` keeps the keyword's span for visibility diagnostics.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Visibility {
+    Private,
+    Public(Span),
+}
+
+impl Visibility {
+    pub fn is_public(self) -> bool {
+        matches!(self, Visibility::Public(_))
+    }
 }
 
 /// `while i < 10 { … }`
@@ -161,6 +107,15 @@ pub struct LetDecl<'src> {
 pub struct While<'src> {
     pub condition: Expr<'src>,
     pub body: Block<'src>,
+    pub span: Span,
+}
+
+/// `{ stmt* }`: a function or `while` body. Unlike a block *expression* it has no value, so it can't end in a
+/// tail expression.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Block<'src> {
+    pub stmts: Vec<Stmt<'src>>,
+    /// From `{` through `}`.
     pub span: Span,
 }
 
@@ -318,7 +273,7 @@ pub struct InterfaceDecl<'src> {
     pub vis: Visibility,
     pub name: Ident<'src>,
     pub generics: Generics<'src>,
-    pub methods: Vec<MethodSig<'src>>,
+    pub methods: Vec<InterfaceMethod<'src>>,
     pub span: Span,
 }
 
@@ -331,7 +286,7 @@ impl InterfaceDecl<'_> {
 
 /// `func show(self): string;` inside an interface.
 #[derive(Clone, Debug, PartialEq)]
-pub struct MethodSig<'src> {
+pub struct InterfaceMethod<'src> {
     pub sig: FnSig<'src>,
     /// From `func` through `;`.
     pub span: Span,
@@ -360,10 +315,6 @@ fn header(span: Span, name: Ident, generics: &Generics) -> Span {
     span.until(generics.span().unwrap_or(name.span))
 }
 
-// ---------------------------------------------------------------------------------------------------------------
-// Types
-// ---------------------------------------------------------------------------------------------------------------
-
 /// A type as written: `number`, `List<T>?`, `(number, string)`, `func(number): bool`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct TypeAst<'src> {
@@ -387,7 +338,7 @@ pub enum TypeAstKind<'src> {
     },
 }
 
-/// A type name with optional type arguments: `List<T>`. Also the target and interfaces of an `impl`.
+/// A type name with optional type arguments: `List<T>`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct NamedType<'src> {
     pub name: Ident<'src>,
@@ -395,10 +346,6 @@ pub struct NamedType<'src> {
     pub args: Vec<TypeAst<'src>>,
     pub span: Span,
 }
-
-// ---------------------------------------------------------------------------------------------------------------
-// Expressions
-// ---------------------------------------------------------------------------------------------------------------
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Expr<'src> {
@@ -425,7 +372,7 @@ pub enum ExprKind<'src> {
     /// `1`, `"text"`, `true`, `nil`
     Literal(Literal),
     /// `"x is ${x}"`. Literal parts are never empty strings.
-    StringInterp(Vec<StringPart<'src>>),
+    StringInterpolation(Vec<StringPart<'src>>),
     /// `x`, `self`, or a type name used as a value (`Point`).
     Variable(Ident<'src>),
     /// `(a + b)`
@@ -574,7 +521,7 @@ impl Member<'_> {
     }
 }
 
-impl std::fmt::Display for Member<'_> {
+impl Display for Member<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Member::Named(name) => f.write_str(name.name),
@@ -633,7 +580,6 @@ impl CallArg<'_> {
 #[derive(Clone, Debug, PartialEq)]
 pub struct LambdaParam<'src> {
     pub name: Ident<'src>,
-    /// `None` when omitted: inferred from the expected type.
     pub ty: Option<TypeAst<'src>>,
 }
 
@@ -721,10 +667,6 @@ impl LogicalOp {
     }
 }
 
-// ---------------------------------------------------------------------------------------------------------------
-// Patterns and bindings
-// ---------------------------------------------------------------------------------------------------------------
-
 /// The left side of a match arm.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Pattern<'src> {
@@ -742,8 +684,7 @@ pub enum PatternKind<'src> {
     Variant {
         enum_name: Option<Ident<'src>>,
         variant: Ident<'src>,
-        /// `None` without parentheses. Several payload bindings form a `Tuple` binding, and named ones a `Struct`
-        /// binding named after the variant.
+        /// `None` without parentheses. A payload is just a binding.
         payload: Option<Binding<'src>>,
     },
 }
@@ -776,4 +717,34 @@ pub struct FieldBinding<'src> {
     pub field: Ident<'src>,
     pub binding: Binding<'src>,
     pub span: Span,
+}
+
+/// A name as written in the source: `x`, `Point`, `self`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Ident<'src> {
+    pub name: &'src str,
+    pub span: Span,
+}
+
+/// A value with the span of the source text it came from, for operators.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Spanned<T> {
+    pub node: T,
+    pub span: Span,
+}
+
+/// A delimited list, `( … )`, `< … >` or `| … |`, with the spans of its delimiters. `close` is a zero-width
+/// point after the last token when the closer was missing (which is then a reported error).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Delimited<T> {
+    pub open: Span,
+    pub items: Vec<T>,
+    pub close: Span,
+}
+
+impl<T> Delimited<T> {
+    /// From the opener through the closer.
+    pub fn span(&self) -> Span {
+        self.open.merge(self.close)
+    }
 }

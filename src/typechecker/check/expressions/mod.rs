@@ -72,7 +72,7 @@ impl<'src> TypeChecker<'src> {
 
             AstKind::Grouping(inner) => self.check_expression(inner, expected),
 
-            AstKind::StringInterp(parts) => {
+            AstKind::StringInterpolation(parts) => {
                 let typed_parts = parts
                     .iter()
                     .map(|part| match part {

@@ -1,12 +1,16 @@
 use crate::parser::TokT;
 use crate::parser::ast::{Generics, NamedType, TypeAst, TypeAstKind};
 use crate::parser::error::{Expected, ParenContext};
-use crate::parser::lists::{ListSpec, ParsedList};
+use crate::parser::lists::{Delim, ListSpec, ParsedList};
+use crate::parser::token_set::{TokenSet, tokens};
 use crate::parser::{PResult, Parser};
 use crate::scanner::Span;
 
 /// FIRST set of a type: the tokens `type_ast` dispatches on.
-pub(super) const TYPE_START: &[TokT] = &[TokT::Identifier, TokT::LeftParen, TokT::Func];
+pub(super) const TYPE_FIRST: TokenSet = tokens![Identifier, LeftParen, Func];
+
+/// Just a name: the FIRST set of lists of names (generic parameters, interface names, imports, lambda parameters).
+pub(super) const IDENT_FIRST: TokenSet = TokenSet::single(TokT::Identifier);
 
 impl<'src> Parser<'src> {
     /// `: T` if present (`let`, parameters, lambda parameters, return types).
@@ -18,13 +22,14 @@ impl<'src> Parser<'src> {
         }
     }
 
-    /// `<T, U>` if the current token is `<`, else nothing.
-    pub(super) fn generic_params(&mut self) -> Generics<'src> {
+    /// `<T, U>` if the current token is `<`, else nothing. `follow` is what comes after the list in the declaration
+    /// (`{` after `struct S<T>`): a broken list recovers up to it, so the declaration still parses.
+    pub(super) fn generic_params(&mut self, follow: impl Into<TokenSet>) -> Generics<'src> {
         if !self.check(TokT::Less) {
             return Generics(None);
         }
-        let list = self.delimited(
-            ListSpec::angle("generic parameter", &[TokT::Identifier]),
+        let list = self.awaiting(follow).delimited(
+            ListSpec::new(Delim::Angle, "generic parameter", IDENT_FIRST),
             |p| p.expect_ident("`<`"),
         );
         Generics(Some(list.into_ast()))
@@ -35,22 +40,28 @@ impl<'src> Parser<'src> {
         if !self.check(TokT::Less) {
             return vec![];
         }
-        self.type_arg_list().items
+        self.type_arg_list().inner.items
     }
 
     /// `<ConcreteA, ConcreteB>`, starting at the `<`.
     pub(super) fn type_arg_list(&mut self) -> ParsedList<TypeAst<'src>> {
-        self.delimited(ListSpec::angle("type argument", TYPE_START), Self::type_ast)
+        self.delimited(
+            ListSpec::new(Delim::Angle, "type argument", TYPE_FIRST),
+            Self::type_ast,
+        )
     }
 
     pub(super) fn type_ast(&mut self) -> PResult<TypeAst<'src>> {
-        let start = self.start_span();
+        let start = self.current.span;
         let kind = match self.current.kind {
             TokT::Func => return self.function_type(),
             TokT::LeftParen => {
-                let types = self.delimited(ListSpec::paren("type", TYPE_START), Self::type_ast);
+                let types = self.delimited(
+                    ListSpec::new(Delim::Paren, "type", TYPE_FIRST),
+                    Self::type_ast,
+                );
                 self.validate_tuple(&types, ParenContext::TupleType);
-                TypeAstKind::Tuple(types.items)
+                TypeAstKind::Tuple(types.inner.items)
             }
             TokT::Identifier => TypeAstKind::Named(self.named_type()),
             _ => return Err(self.err_unexpected(Expected::Type, None)),
@@ -103,15 +114,15 @@ impl<'src> Parser<'src> {
         } else {
             self.expect(TokT::LeftParen, "`func`")?.span
         };
-        let params = self.delimited_after(
+        let params = self.delimited_opened(
             open,
-            ListSpec::paren("parameter type", TYPE_START),
+            ListSpec::new(Delim::Paren, "parameter type", TYPE_FIRST),
             Self::type_ast,
         );
         let ret = self.type_annotation()?.map(Box::new);
         let func = TypeAst {
             kind: TypeAstKind::Fn {
-                params: params.items,
+                params: params.inner.items,
                 ret,
             },
             span: self.span_from(start),

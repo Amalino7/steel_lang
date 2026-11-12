@@ -56,18 +56,22 @@ fn test_bad_item_is_skipped_to_the_next_comma() {
 
 #[test]
 fn test_wrong_closer_is_reported_once() {
-    assert_parse_errors("let x = f(1, ]; let y = 2;", &[("E1012", "1:14")]);
+    // The `]` is reported as the missing item, and the `(` as unclosed where the statement ends.
+    assert_parse_errors(
+        "let x = f(1, ]; let y = 2;",
+        &[("E1010", "1:14"), ("E1012", "1:15")],
+    );
 }
 
 #[test]
-fn test_list_stopped_mid_line_after_an_item_offers_a_comma_too() {
+fn test_list_stopped_mid_line_after_an_item_names_only_the_closer() {
+    // A token that could start an item is already taken as a missing `,`, so whatever stops the list can't be
+    // fixed by a `,`.
     assert_parse_errors("let x = f(1 => 2); let y = 3;", &[("E1012", "1:13")]);
     assert_error_contains(
         "let x = f(1 => 2); let y = 3;",
-        "expected `,` or `)`, found `=>`",
+        "expected `)` to close `(`, found `=>`",
     );
-    // At a statement boundary only the closer is a likely fix.
-    assert_error_contains("let x = f(1, 2;", "expected `)` to close `(`");
 }
 
 #[test]
@@ -177,10 +181,11 @@ fn test_unclosed_nested_generics_do_not_swallow_the_initializer() {
 
 #[test]
 fn test_list_cut_at_a_line_break_leaves_the_next_line_alone() {
-    // `g(c +)` is parsed as its own statement, so its error is reported too.
+    // `g(c +)` is taken as the next argument behind a missing `,` (as close a fix as a missing `)` and `;`), so
+    // its own error is still reported, and the `(` is unclosed at the `;`.
     assert_parse_errors(
         "let x = f(a, b\ng(c +);",
-        &[("E1012", "1:15"), ("E1010", "2:6")],
+        &[("E1013", "1:15"), ("E1010", "2:6"), ("E1012", "2:7")],
     );
 }
 
@@ -198,4 +203,169 @@ fn test_bad_binding_in_a_pattern_names_its_real_context() {
         "expected a name after `(`",
     );
     assert_error_contains("let 1 = 2;", "expected a name after `let`");
+}
+
+#[test]
+fn test_unclosed_multi_line_list_is_reported_at_the_line_break() {
+    // `g(c)` is taken as the next argument behind a missing `,`; the list never closes, so the `(` is unclosed at
+    // the `;`. The next statement still parses.
+    assert_parse_errors(
+        "let x = foo(\n    a,\n    b\ng(c);\nlet y = 1 +;",
+        &[("E1013", "3:6"), ("E1012", "4:5"), ("E1010", "5:12")],
+    );
+}
+
+#[test]
+fn test_missing_comma_at_a_line_break_is_reported_once_the_list_closes() {
+    assert_parse_errors(
+        "let x = foo(a, b\n    c.d);\nlet y = 1 +;",
+        &[("E1013", "1:17"), ("E1010", "3:12")],
+    );
+    assert_parse_errors(
+        "let x = foo(a, b\n    c, d);\nlet y = 1 +;",
+        &[("E1013", "1:17"), ("E1010", "3:12")],
+    );
+}
+
+#[test]
+fn test_block_after_an_argument_is_the_body_of_an_unclosed_condition() {
+    // Not a block argument with its `,` missing: the `if` keeps its body and its `else`.
+    assert_parse_errors(
+        "func f() {\n    if foo(a, b {\n        g();\n    } else {\n        h();\n    }\n    let z = 1 +;\n}",
+        &[("E1012", "2:17"), ("E1010", "7:16")],
+    );
+}
+
+#[test]
+fn test_statement_expression_after_an_argument_ends_the_list() {
+    // A line-start `return` is the code after the list, not the next argument behind a missing `,`.
+    assert_parse_errors(
+        "func f() {\n    let x = foo(a, b\n    return x;\n}\nlet y = 1 +;",
+        &[("E1012", "2:21"), ("E1010", "5:12")],
+    );
+    assert_error_count(
+        "func f() { let x = (a + b match c { _ => 1 } let y = 1 +; }",
+        3,
+    );
+}
+
+#[test]
+fn test_failed_argument_recovery_stops_at_the_condition_body() {
+    // The bad argument is reported, then the `(` left unclosed at the `{`, which stays the `if`'s body.
+    assert_parse_errors(
+        "func f() {\n    if foo(a + * b {\n        g();\n    }\n    let z = 1 +;\n}",
+        &[("E1010", "2:16"), ("E1012", "2:20"), ("E1010", "5:16")],
+    );
+}
+
+#[test]
+fn test_mistyped_closer_awaited_by_an_outer_block_closes_the_list() {
+    // The `}` is mid-line on the `[`'s line, and the function's `{` is on an earlier line: it is a mistyped `]`,
+    // and the function keeps its own `}`.
+    assert_parse_errors(
+        "func f() {\n    let a = [1, 3, };\n    g();\n}\nlet y = 1 +;",
+        &[("E1012", "2:20"), ("E1010", "5:12")],
+    );
+}
+
+#[test]
+fn test_closer_of_a_block_opened_on_the_same_line_stays_the_blocks() {
+    assert_parse_errors(
+        "func f() {\n    let v = { foo(1, 2 };\n    let y = 1 +;\n}",
+        &[("E1012", "2:24"), ("E1010", "3:16")],
+    );
+}
+
+#[test]
+fn test_failed_item_in_an_angle_or_pipe_list_stops_at_the_body() {
+    // The body after the broken list is parsed, so its own error is found.
+    // The bad item is reported, then the list left unclosed at the body's `{`.
+    assert_parse_errors(
+        "func f(): List<* {\n    let x = 1 +;\n}\nlet y = 2 +;",
+        &[
+            ("E1010", "1:16"),
+            ("E1012", "1:18"),
+            ("E1010", "2:16"),
+            ("E1010", "4:12"),
+        ],
+    );
+    assert_parse_errors(
+        "let f = |a, * {\n    let x = 1 +;\n};\nlet y = 2 +;",
+        &[
+            ("E1010", "1:13"),
+            ("E1012", "1:15"),
+            ("E1010", "2:16"),
+            ("E1010", "4:12"),
+        ],
+    );
+}
+
+#[test]
+fn test_item_failing_on_a_statement_keyword_is_skipped_past_it() {
+    // The keyword is the bad item, not the code after the list: the list still closes.
+    assert_parse_errors("func f(match: number) {}", &[("E1011", "1:8")]);
+    assert_parse_errors(
+        "func f(): List<if> { let x = 1 +; }",
+        &[("E1010", "1:16"), ("E1010", "1:33")],
+    );
+}
+
+// Junk after a complete item: the list reports the missing closer and skips the junk itself, up to its closer or the
+// token the parent awaits next. The second error in each source proves the parent went on parsing.
+
+#[test]
+fn test_junk_in_generic_params_leaves_the_declaration_to_parse() {
+    assert_parse_errors(
+        "struct S<A ** > { a: Int, b: }",
+        &[("E1012", "1:12"), ("E1010", "1:30")],
+    );
+    assert_parse_errors(
+        "impl Foo<A ** { func a() { 1 +; } }",
+        &[("E1012", "1:12"), ("E1010", "1:31")],
+    );
+}
+
+#[test]
+fn test_unclosed_generic_params_stop_at_the_parameter_list() {
+    assert_parse_errors(
+        "func f<A ** (a: Int) { let x = 1 +; }",
+        &[("E1012", "1:10"), ("E1010", "1:35")],
+    );
+}
+
+#[test]
+fn test_broken_let_binding_or_annotation_stops_at_the_equals() {
+    assert_parse_errors(
+        "let (a, b] = (1, 2 +);",
+        &[("E1012", "1:10"), ("E1010", "1:21")],
+    );
+    assert_parse_errors(
+        "let x: List<Int ** = 1 +;",
+        &[("E1012", "1:17"), ("E1010", "1:25")],
+    );
+}
+
+#[test]
+fn test_skip_after_a_mistyped_closer_stops_at_a_line_start_statement() {
+    // The skip used to run through the `if` block and lose the `h(;` error.
+    assert_parse_errors(
+        "let x = g(1 ]\nif x {\n    h(;\n}",
+        &[("E1012", "1:13"), ("E1010", "1:14"), ("E1012", "3:7")],
+    );
+}
+
+#[test]
+fn test_an_enclosing_lists_comma_is_not_an_inner_lists_end() {
+    assert_parse_errors(
+        "func f() {\n    let a = f(g(, 1));\n}",
+        &[("E1010", "2:17")],
+    );
+}
+
+#[test]
+fn test_a_block_inside_a_list_ignores_the_lists_comma() {
+    assert_parse_errors(
+        "func f() {\n    let a = f({ a, b });\n}",
+        &[("E1010", "2:18")],
+    );
 }

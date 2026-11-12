@@ -1,182 +1,222 @@
-//! Error recovery: the restart token sets, balanced skipping and the separator-less item loop (`sequence`).
+//! Error recovery: where to restart after a bad construct, and which enclosing construct owns a closer.
 //!
-//! Callers are the recovery points (`sequence` for top level, blocks and `impl`/`interface` bodies,
-//! `list_items`, the match-arm loop), plus `close_delimiter` and the import header. Everything else returns
-//! `Err` and lets one of them recover. An error is always pushed before recovering.
+//! Most parsers just return `Err`. The recovery points ([`Parser::sequence`], `comma_items`, the import header) report
+//! it and [`Parser::sync`] to a place where parsing can resume. An error is always pushed before skipping.
+//!
+//! Ownership is tracked in the [`Boundary`]: a construct puts the tokens it will consume on it while parsing its
+//! inside ([`Parser::awaiting`], or the delimiter guard in `lists.rs`). Recovery never skips past a token on the
+//! boundary, and a closer that is not on it belongs to nobody and is junk.
 
-use crate::parser::{PResult, Parser};
-use crate::scanner::TokenType as TokT;
+use crate::parser::expressions::STMT_LIKE_EXPR_FIRST;
+use crate::parser::token_set::{TokenSet, tokens};
+use crate::parser::{Parser, TokT};
+use std::mem;
+use std::ops::{Deref, DerefMut};
 
-// Restart points. Slices don't union, so a set that extends another is written out in full and a test keeps the
-// two in sync.
-
-/// Tokens that always start a declaration. `Func` is not in the set because it also starts a function type; see
-/// [`LINE_START_STOPS`].
-const DECL_START: &[TokT] = &[
-    TokT::Struct,
-    TokT::Enum,
-    TokT::Impl,
-    TokT::Interface,
-    TokT::Extern,
-    TokT::Public,
-    TokT::Import,
-    TokT::Let,
+/// Tokens that start a declaration.
+const DECL_KEYWORDS: TokenSet = tokens![
+    Struct, Enum, Impl, Interface, Extern, Public, Import, Let, Func,
 ];
 
-/// Tokens that always start a statement: [`DECL_START`] plus `while`.
-const STMT_START: &[TokT] = &[
-    TokT::Struct,
-    TokT::Enum,
-    TokT::Impl,
-    TokT::Interface,
-    TokT::Extern,
-    TokT::Public,
-    TokT::Import,
-    TokT::Let,
-    TokT::While,
-];
+pub(super) const STMT_KEYWORDS: TokenSet = DECL_KEYWORDS.with(TokT::While);
 
-/// Restart points only when they are the first token on their line: mid-line they are usually part of the
-/// expression being skipped (`let x = if …`, `let f: func(…)`).
-const LINE_START_STOPS: &[TokT] = &[TokT::Func, TokT::If, TokT::Match, TokT::Return];
+/// Restart points only as the first token of a line, since mid-line they are often part of the code being skipped
+/// (`let x = if …`). `func` is one of them because it also starts a function type (`let f: func(…)`).
+pub(super) const RESTART_AT_LINE_START: TokenSet = STMT_LIKE_EXPR_FIRST.with(TokT::Func);
 
-/// Where a list item's or match arm's recovery gives up on the enclosing construct: `;` and [`STMT_START`].
-/// Keeps an unclosed `f(a, b⏎let x = 1;` from swallowing the rest of the file.
-pub(super) const RECOVERY_STOP: &[TokT] = &[
-    TokT::Semicolon,
-    TokT::Struct,
-    TokT::Enum,
-    TokT::Impl,
-    TokT::Interface,
-    TokT::Extern,
-    TokT::Public,
-    TokT::Import,
-    TokT::Let,
-    TokT::While,
-];
+/// Tokens that never occur directly inside `( )`, `[ ]` or `${ }`, so meeting one there means the bracket is unclosed.
+/// Lists and recovery stop at them, so that `f(a, b⏎let x = 1;` doesn't swallow the rest of the file.
+pub(super) const RESTART_ANYWHERE: TokenSet =
+    STMT_KEYWORDS.with(TokT::Semicolon).without(TokT::Func);
 
-fn is_opener(k: TokT) -> bool {
-    matches!(
-        k,
-        TokT::LeftParen | TokT::QuestionParen | TokT::LeftBracket | TokT::LeftBrace
-    )
+/// [`RESTART_ANYWHERE`] without `;`, for places where a `;` is likely a typo (`match` arms).
+pub(super) const RESTART_ANYWHERE_NO_SEMI: TokenSet = RESTART_ANYWHERE.without(TokT::Semicolon);
+
+/// Declarations that only occur at the top level. In an `impl` or `interface` body one means its `}` is missing.
+pub(super) const TOP_LEVEL_ONLY: TokenSet = tokens![Struct, Enum, Impl, Interface, Import];
+
+/// What the enclosing constructs wait for. Saved and restored as a whole by [`BoundaryGuard`].
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Boundary {
+    /// Tokens an enclosing construct will consume: closers, and tokens that follow it (an `if` condition's `{`).
+    pub(super) awaited: TokenSet,
+    /// Line of the innermost `{` whose `}` is awaited, for `at_mistyped_brace` (in `lists.rs`).
+    pub(super) brace_line: Option<u32>,
 }
 
-pub(super) fn is_closer(k: TokT) -> bool {
-    matches!(k, TokT::RightParen | TokT::RightBracket | TokT::RightBrace)
+impl Boundary {
+    /// Only EOF, which ends every construct.
+    pub(super) const INITIAL: Boundary = Boundary {
+        awaited: TokenSet::single(TokT::Eof),
+        brace_line: None,
+    };
+}
+
+/// A temporary change to the boundary, undone on drop (so also on `?`). Derefs to the parser, so parse through it:
+/// `self.awaiting(TokT::LeftBrace).expression()?`.
+pub(super) struct BoundaryGuard<'p, 'src> {
+    parser: &'p mut Parser<'src>,
+    saved: Boundary,
+}
+
+impl<'src> Deref for BoundaryGuard<'_, 'src> {
+    type Target = Parser<'src>;
+
+    fn deref(&self) -> &Parser<'src> {
+        self.parser
+    }
+}
+
+impl DerefMut for BoundaryGuard<'_, '_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.parser
+    }
+}
+
+impl Drop for BoundaryGuard<'_, '_> {
+    fn drop(&mut self) {
+        self.parser.boundary = self.saved;
+    }
 }
 
 impl<'src> Parser<'src> {
-    /// Skips tokens until the current token is in one of `stops` at nesting depth 0, is an unmatched closer, or
-    /// is EOF. Never consumes the stop token or the unmatched closer: the closer belongs to an enclosing
-    /// construct, whose `close_delimiter` needs it.
-    pub(super) fn skip_to(&mut self, stops: &[&[TokT]]) {
-        self.skip_until(|p| stops.iter().any(|set| p.check_any(set)));
+    /// Adds `tokens` to the boundary: what an enclosing construct will consume after this one (an `if` condition's `{`).
+    /// A delimiter's own closer is added by `lists.rs`.
+    pub(super) fn awaiting(&mut self, tokens: impl Into<TokenSet>) -> BoundaryGuard<'_, 'src> {
+        let saved = self.boundary;
+        self.boundary.awaited = saved.awaited.union(tokens.into());
+        BoundaryGuard {
+            parser: self,
+            saved,
+        }
     }
 
-    /// [`Self::skip_to`] with an arbitrary stop condition, evaluated at depth 0 only.
-    ///
-    /// Depth is one counter over `()`, `[]` and `{}`, so `(]` counts as balanced; that's enough for recovery.
-    /// `|` opens and closes, so it isn't counted. String interpolation needs no special case: the scanner folds
-    /// the `}` that ends `${…}` into the next string piece.
-    fn skip_until(&mut self, stop: impl Fn(&Self) -> bool) {
-        let mut depth = 0u32;
+    /// Replaces the boundary instead of extending it, for a construct nothing outside can end. Used for `${…}`: the
+    /// scanner guarantees it closes with its own `}`, so a `)` inside it is junk even if a call is open around the string.
+    pub(super) fn isolated(&mut self, tokens: impl Into<TokenSet>) -> BoundaryGuard<'_, 'src> {
+        let fresh = Boundary {
+            awaited: Boundary::INITIAL.awaited.union(tokens.into()),
+            brace_line: None,
+        };
+        let saved = mem::replace(&mut self.boundary, fresh);
+        BoundaryGuard {
+            parser: self,
+            saved,
+        }
+    }
+
+    pub(super) fn at_awaited(&self) -> bool {
+        self.check_any(self.boundary.awaited)
+    }
+
+    /// A [`RESTART_AT_LINE_START`] token at the start of a line.
+    pub(super) fn at_line_restart(&self) -> bool {
+        self.at_line_start() && self.check_any(RESTART_AT_LINE_START)
+    }
+
+    /// Skips to a restart point of `policy`, a token on the boundary, or EOF, then consumes the policy's separator if
+    /// there. Nothing stops the skip inside a `{ }` or `${ }` that it entered itself (see [`SkipNesting`]).
+    pub(super) fn sync(&mut self, policy: RecoveryPolicy) {
+        let mut nesting = SkipNesting::default();
         while !self.at_eof() {
-            let kind = self.current.kind;
-            if depth == 0 && (is_closer(kind) || stop(self)) {
-                return;
+            let stop = || {
+                policy.separator.is_some_and(|t| self.check(t))
+                    || self.check_any(policy.anywhere)
+                    || (self.at_line_start() && self.check_any(policy.at_line_start))
+                    || self.at_awaited()
+            };
+            if nesting.is_outside() && stop() {
+                break;
             }
-            if is_opener(kind) {
-                depth += 1;
-            } else if is_closer(kind) {
-                depth -= 1;
-            }
+            nesting.step(self.current.kind);
             self.advance();
         }
-    }
-
-    /// Statement recovery inside a block: skips past the next `;`, or to the next statement start, an unmatched
-    /// closer or EOF. `func`/`if`/`match`/`return` restart only at the start of a line.
-    pub(super) fn recover_stmt(&mut self) {
-        self.skip_until(|p| {
-            p.check(TokT::Semicolon)
-                || p.check_any(STMT_START)
-                || (p.check_any(LINE_START_STOPS) && p.at_line_start())
-        });
-        self.try_consume(TokT::Semicolon);
-    }
-
-    /// Top-level recovery: like [`Self::recover_stmt`] (the top level holds statements too), but an unmatched
-    /// closer has no enclosing construct here, so it is stepped over.
-    pub(super) fn recover_top_level(&mut self) {
-        loop {
-            self.recover_stmt();
-            if !is_closer(self.current.kind) || self.previous.kind == TokT::Semicolon {
-                return;
-            }
-            self.advance();
+        if let Some(separator) = policy.separator {
+            self.try_consume(separator);
         }
-    }
-
-    /// Item recovery inside an `impl` or `interface` body: skips to the next declaration keyword, a line-start
-    /// `func`, past a `;`, or to the unmatched `}` that ends the body.
-    pub(super) fn recover_item(&mut self) {
-        self.skip_until(|p| {
-            p.check(TokT::Semicolon)
-                || p.check_any(DECL_START)
-                || (p.check(TokT::Func) && p.at_line_start())
-        });
-        self.try_consume(TokT::Semicolon);
-    }
-
-    /// Parses `item*` until the current token is in `close` (not consumed) or EOF. A failed item is reported and
-    /// followed by `recover`. If recovery didn't move, the current token is one no item accepts but `recover`
-    /// stops on (a stray `)`, or `let` in an `impl` body): it is stepped over and recovery runs again, so the
-    /// loop always progresses and the rest of the bad item isn't reported a second time.
-    pub(super) fn sequence<T>(
-        &mut self,
-        close: &[TokT],
-        recover: fn(&mut Self),
-        mut item: impl FnMut(&mut Self) -> PResult<T>,
-    ) -> Vec<T> {
-        let mut items = vec![];
-        while !self.check_any(close) && !self.at_eof() {
-            let before = self.pos;
-            match item(self) {
-                Ok(t) => items.push(t),
-                Err(e) => {
-                    self.errors.push(e);
-                    recover(self);
-                    if self.pos == before && !self.check_any(close) {
-                        self.advance();
-                        recover(self);
-                    }
-                }
-            }
-        }
-        items
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+/// The restart points of [`Parser::sync`], besides the boundary.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct RecoveryPolicy {
+    /// Ends the failed item; consumed.
+    separator: Option<TokT>,
+    anywhere: TokenSet,
+    at_line_start: TokenSet,
+}
 
-    fn is_subset(sub: &[TokT], sup: &[TokT]) -> bool {
-        sub.iter().all(|k| sup.contains(k))
+impl RecoveryPolicy {
+    pub const fn new(separator: Option<TokT>, anywhere: TokenSet, at_line_start: TokenSet) -> Self {
+        Self {
+            separator,
+            anywhere,
+            at_line_start,
+        }
     }
 
-    #[test]
-    fn test_stmt_start_extends_decl_start() {
-        assert!(is_subset(DECL_START, STMT_START));
-        assert_eq!(STMT_START.len(), DECL_START.len() + 1);
-        assert!(STMT_START.contains(&TokT::While));
+    /// Whether every token this policy stops at (besides its consumed separator) starts an item of the sequence or ends
+    /// it. Otherwise `sync` can stop where the sequence makes no progress: the next item fails on the same token and
+    /// `sync` stays put again. [`SequenceSpec::new`](crate::parser::lists::SequenceSpec::new) asserts it at compile time.
+    pub const fn fits(self, item_first: TokenSet, ends_at: TokenSet) -> bool {
+        let stops = self.anywhere.union(self.at_line_start);
+        let stops = match self.separator {
+            Some(separator) => stops.without(separator),
+            None => stops,
+        };
+        stops.is_subset(item_first.union(ends_at))
     }
 
-    #[test]
-    fn test_recovery_stop_is_semicolon_and_stmt_start() {
-        assert!(is_subset(STMT_START, RECOVERY_STOP));
-        assert_eq!(RECOVERY_STOP.len(), STMT_START.len() + 1);
-        assert!(RECOVERY_STOP.contains(&TokT::Semicolon));
+    /// No restart points of its own: only the boundary stops it. For `${…}`, whose end is always found, so stopping
+    /// earlier would leave the cursor inside the string.
+    pub const BOUNDARY: RecoveryPolicy =
+        RecoveryPolicy::new(None, TokenSet::EMPTY, TokenSet::EMPTY);
+
+    /// Top level, blocks and the import header.
+    pub const STMT: RecoveryPolicy = RecoveryPolicy {
+        separator: Some(TokT::Semicolon),
+        anywhere: RESTART_ANYWHERE,
+        at_line_start: RESTART_AT_LINE_START,
+    };
+    /// Lists, after a failed item or junk before the closer. The `,` and the closer are on the boundary: `comma_items`
+    /// adds the `,` around each item, `expect_closer` the closer.
+    pub const LIST: RecoveryPolicy = RecoveryPolicy {
+        separator: None,
+        anywhere: RESTART_ANYWHERE,
+        at_line_start: RESTART_AT_LINE_START,
+    };
+    /// `impl` and `interface` bodies: the next member, or a [`TOP_LEVEL_ONLY`] declaration, which ends the body.
+    /// `func` only counts at a line start, as it may be part of a type.
+    pub const MEMBER: RecoveryPolicy = RecoveryPolicy {
+        separator: Some(TokT::Semicolon),
+        anywhere: TOP_LEVEL_ONLY.union(tokens![Extern, Public]),
+        at_line_start: tokens![Func],
+    };
+}
+
+pub(super) const CLOSERS: TokenSet =
+    tokens![RightParen, RightBracket, RightBrace, StringMid, StringTail];
+
+/// The `{ }` and `${ }` a skip has entered. `(` and `[` aren't tracked because a skip starts in broken code where they
+/// are unreliable, and `<` and `|` are also operators. Braces are tracked so a skip doesn't leave or split a block.
+#[derive(Default)]
+struct SkipNesting {
+    braces: u32,
+}
+
+impl SkipNesting {
+    fn is_outside(&self) -> bool {
+        self.braces == 0
+    }
+
+    /// An unmatched closer is junk and changes nothing. `StringMid` closes one `${` and opens the next, so it's neutral.
+    fn step(&mut self, kind: TokT) {
+        match kind {
+            TokT::LeftBrace => self.braces += 1,
+            TokT::RightBrace => self.braces = self.braces.saturating_sub(1),
+            TokT::StringHead => self.braces += 1,
+            TokT::StringTail => self.braces = self.braces.saturating_sub(1),
+            _ => {}
+        }
     }
 }
